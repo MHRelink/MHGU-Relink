@@ -1,13 +1,23 @@
 import asyncio
 import hashlib
-import socket
 import struct
 import unittest
 
 from mhgu_hub import protocol as P
 from mhgu_hub.config import Peer
+from mhgu_hub.identity import Identity
 
-from tests.helpers import connect, header, host_hub, info, join_through, list_hubs, start
+from tests.helpers import (
+    connect,
+    direct_roundtrip,
+    header,
+    host_hub,
+    join_through,
+    list_hubs,
+    peer_to,
+    start,
+    udp_roundtrip,
+)
 
 
 def friend(secret: byte) -> bytes:
@@ -27,88 +37,118 @@ async def poll_presence(server, secret: byte, friends: list[bytes]) -> int:
         await conn.close()
 
 
-async def udp_roundtrip(server_a, server_b, player_pair, host_pair):
-    loop = asyncio.get_running_loop()
-    pu = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-    hu = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-    pu.bind(("127.0.0.1", 0))
-    hu.bind(("127.0.0.1", 0))
-    pu.setblocking(False)
-    hu.setblocking(False)
-    try:
-        prefix = lambda pair, secret: P.UDP_MAGIC + P.u32(pair) + P.u64(secret)
-        hu.sendto(prefix(*host_pair), ("127.0.0.1", server_b.addr[1]))
-        pu.sendto(prefix(*player_pair), ("127.0.0.1", server_a.addr[1]))
-        await asyncio.sleep(0.1)
-        pu.sendto(prefix(*player_pair) + b"up", ("127.0.0.1", server_a.addr[1]))
-        data, _ = await asyncio.wait_for(loop.sock_recvfrom(hu, 64), 3)
-        assert data == b"up", data
-        hu.sendto(prefix(*host_pair) + b"down", ("127.0.0.1", server_b.addr[1]))
-        data, _ = await asyncio.wait_for(loop.sock_recvfrom(pu, 64), 3)
-        assert data == b"down", data
-    finally:
-        pu.close()
-        hu.close()
+def hello2(identity: Identity) -> bytes:
+    return (
+        P.FED_MAGIC
+        + struct.pack("<H", P.FED_VERSION2)
+        + bytes([len(identity.id)])
+        + identity.id.encode()
+        + identity.public
+        + b"\x01B"
+        + b"\0" * P.FED_NONCE
+    )
 
 
-async def direct_roundtrip(server_a, server_b, player_pair, host_pair):
-    loop = asyncio.get_running_loop()
-    pu = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-    hu = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-    pu.bind(("127.0.0.1", 0))
-    hu.bind(("127.0.0.1", 0))
-    pu.setblocking(False)
-    hu.setblocking(False)
-    try:
-        prefix = lambda pair, secret: P.UDP_MAGIC + P.u32(pair) + P.u64(secret)
-        query = lambda pair, secret: prefix(pair, secret) + P.PEER_QUERY + b"\0" * 12
+class VersionTests(unittest.IsolatedAsyncioTestCase):
+    async def test_v1_hello_rejected(self):
+        server = await start()
+        try:
+            conn = await connect(server.addr[1])
+            await conn.send(P.T_FED_HELLO, P.FED_MAGIC + struct.pack("<H", 1) + b"\0" * 16)
+            typ, payload = await conn.read(P.FED_MAX_FRAME)
+            self.assertEqual(typ, P.T_ERROR)
+            self.assertEqual(struct.unpack("<I", payload[:4])[0], P.ERR_VERSION)
+            await conn.close()
+        finally:
+            await server.close()
 
-        async def answer(sock, port):
-            pu.sendto if False else None
-            while True:
-                data, _ = await asyncio.wait_for(loop.sock_recvfrom(sock, 64), 3)
-                if len(data) == P.UDP_QUERY_SIZE and data[:4] == P.PEER_ANSWER:
-                    pair = struct.unpack("<I", data[4:8])[0]
-                    secret = struct.unpack("<Q", data[8:16])[0]
-                    addr = (socket.inet_ntoa(data[16:20]), struct.unpack(">H", data[20:22])[0])
-                    dkey = struct.unpack("<Q", data[24:32])[0]
-                    return pair, secret, addr, dkey
+    async def test_v2_hello_rejected_by_default(self):
+        server = await start(lambda cfg: setattr(cfg, "federation_allow", ["*"]))
+        try:
+            conn = await connect(server.addr[1])
+            await conn.send(P.T_FED_HELLO2, hello2(Identity.load("")))
+            typ, payload = await conn.read(P.FED_MAX_FRAME)
+            self.assertEqual(typ, P.T_ERROR)
+            self.assertEqual(struct.unpack("<I", payload[:4])[0], P.ERR_VERSION)
+            await conn.close()
+        finally:
+            await server.close()
 
-        pu.sendto(query(*player_pair), ("127.0.0.1", server_a.addr[1]))
-        hu.sendto(query(*host_pair), ("127.0.0.1", server_b.addr[1]))
-        pa = await answer(pu, server_a.addr[1])
-        ha = await answer(hu, server_b.addr[1])
-        assert pa[0] == player_pair[0] and pa[1] == player_pair[1]
-        assert ha[0] == host_pair[0] and ha[1] == host_pair[1]
-        assert pa[3] and pa[3] == ha[3]
-        pu.sendto(prefix(player_pair[0], pa[3]) + b"direct up", pa[2])
-        data, _ = await asyncio.wait_for(loop.sock_recvfrom(hu, 64), 3)
-        assert data[P.UDP_HEADER :] == b"direct up", data
-        hu.sendto(prefix(host_pair[0], ha[3]) + b"direct down", ha[2])
-        data, _ = await asyncio.wait_for(loop.sock_recvfrom(pu, 64), 3)
-        assert data[P.UDP_HEADER :] == b"direct down", data
-    finally:
-        pu.close()
-        hu.close()
+    async def test_v2_accepted_with_min_version_2(self):
+        b = await start(lambda cfg: (
+            setattr(cfg, "federation_allow", ["*"]),
+            setattr(cfg, "control_addr", ""),
+            setattr(cfg, "federation_min_version", 2),
+            setattr(cfg, "federation_presence", False),
+        ))
+        a = await start(lambda cfg: (
+            setattr(cfg, "federation_min_version", 2),
+            setattr(cfg, "federation_presence", False),
+            setattr(cfg, "federate", [peer_to(b, "B", control=False)]),
+        ))
+        try:
+            host, _ = await host_hub(b, session=11)
+            try:
+                hubs = await list_hubs(a)
+                self.assertEqual(len(hubs), 1)
+                self.assertEqual(a.fed.peers[0].version, 2)
+                self.assertTrue(a.fed.peers[0].degraded)
+                self.assertFalse(a.fed.peer_views()[0]["signed"])
+                player, attach, _, _ = await join_through(a, b, host, hubs[0][0])
+                player.writer.write(b"v2")
+                await player.writer.drain()
+                self.assertEqual(await attach.reader.readexactly(2), b"v2")
+                await player.close()
+                await attach.close()
+            finally:
+                await host.close()
+        finally:
+            await a.close()
+            await b.close()
+
+    async def test_v3_refused_when_peer_only_speaks_v2(self):
+        b = await start(lambda cfg: (
+            setattr(cfg, "federation_allow", ["*"]),
+            setattr(cfg, "control_addr", ""),
+            setattr(cfg, "federation_min_version", 2),
+            setattr(cfg, "federation_presence", False),
+        ))
+        a = await start(lambda cfg: (
+            setattr(cfg, "federation_presence", False),
+            setattr(cfg, "federate", [peer_to(b, "B", control=False)]),
+        ))
+        try:
+            host, _ = await host_hub(b, session=3)
+            try:
+                self.assertEqual(await list_hubs(a), [])
+                self.assertIsNotNone(a.fed.peers[0].last_error)
+                self.assertEqual(a.fed.peers[0].version, 0)
+            finally:
+                await host.close()
+        finally:
+            await a.close()
+            await b.close()
 
 
 class FederationTests(unittest.IsolatedAsyncioTestCase):
-    async def test_v1_list_join_tcp_udp(self):
-        b = await start(lambda c: (setattr(c, "federation_token", "tok"), setattr(c, "federation_name", "B")))
-        a = await start(lambda c: (
-            setattr(c, "federation_token", "tok"),
-            setattr(c, "federation_name", "A"),
-            setattr(c, "federate", [Peer(b.addr[0] + ":" + str(b.addr[1]), token="tok", name="B")]),
+    async def test_v3_list_join_tcp_udp_punch(self):
+        b = await start(lambda cfg: (setattr(cfg, "federation_allow", ["*"]), setattr(cfg, "federation_name", "B")))
+        a = await start(lambda cfg: (
+            setattr(cfg, "federation_allow", ["*"]),
+            setattr(cfg, "federation_name", "A"),
+            setattr(cfg, "federate", [peer_to(b, "B")]),
         ))
         try:
             # Direct UDP needs mutual configuration.
-            b.fed.add_peer(Peer(f"{a.addr[0]}:{a.addr[1]}", token="tok", name="A"))
+            b.fed.add_peer(peer_to(a, "A"))
             host, hub_id = await host_hub(b, session=7)
             try:
                 hubs = await list_hubs(a)
                 self.assertEqual(len(hubs), 1)
                 alias = hubs[0][0]
                 self.assertNotEqual(alias, hub_id)
+                self.assertEqual(a.fed.peers[0].version, 3)
+                self.assertFalse(a.fed.peers[0].degraded)
                 player, attach, host_pair, player_pair = await join_through(a, b, host, alias)
                 try:
                     player.writer.write(b"from player")
@@ -118,7 +158,7 @@ class FederationTests(unittest.IsolatedAsyncioTestCase):
                     await attach.writer.drain()
                     self.assertEqual(await player.reader.readexactly(9), b"from host")
                     await udp_roundtrip(a, b, player_pair, host_pair)
-                    assert player_pair[0] == host_pair[0], "federated direct needs one pair id"
+                    self.assertEqual(player_pair[0], host_pair[0], "federated direct needs one pair id")
                     await direct_roundtrip(a, b, player_pair, host_pair)
                 finally:
                     await player.close()
@@ -129,11 +169,12 @@ class FederationTests(unittest.IsolatedAsyncioTestCase):
             await a.close()
             await b.close()
 
-    async def test_find_by_code_and_invite(self):
-        b = await start(lambda c: (setattr(c, "federation_token", "tok"), setattr(c, "federation_name", "B")))
-        a = await start(lambda c: (
-            setattr(c, "federation_token", "tok"), setattr(c, "federation_name", "A"),
-            setattr(c, "federate", [Peer(f"{b.addr[0]}:{b.addr[1]}", token="tok", name="B")]),
+    async def test_v3_find_by_code_and_invite(self):
+        b = await start(lambda cfg: (setattr(cfg, "federation_allow", ["*"]), setattr(cfg, "federation_name", "B")))
+        a = await start(lambda cfg: (
+            setattr(cfg, "federation_allow", ["*"]),
+            setattr(cfg, "federation_name", "A"),
+            setattr(cfg, "federate", [peer_to(b, "B")]),
         ))
         try:
             host, _ = await host_hub(b, room=5, session=12, code=b"ABCD2345")
@@ -158,49 +199,37 @@ class FederationTests(unittest.IsolatedAsyncioTestCase):
             await a.close()
             await b.close()
 
-    async def test_v2_identity_list_join(self):
-        b = await start(lambda c: (setattr(c, "federation_allow", ["*"]), setattr(c, "federation_name", "B")))
-        a = await start(lambda c: (
-            setattr(c, "federation_name", "A"),
-            setattr(c, "federate", [Peer(f"{b.addr[0]}:{b.addr[1]}", key=b.identity.id, name="B")]),
-        ))
-        try:
-            host, _ = await host_hub(b, session=11)
-            try:
-                hubs = await list_hubs(a)
-                self.assertEqual(len(hubs), 1)
-                player, attach, _, _ = await join_through(a, b, host, hubs[0][0])
-                player.writer.write(b"v2")
-                await player.writer.drain()
-                self.assertEqual(await attach.reader.readexactly(2), b"v2")
-                await player.close()
-                await attach.close()
-            finally:
-                await host.close()
-        finally:
-            await a.close()
-            await b.close()
-
-    async def test_transitive_two_hops(self):
-        c = await start(lambda cfg: (setattr(cfg, "federation_token", "tok"), setattr(cfg, "federation_name", "C")))
-        b = await start(lambda cfg: (
-            setattr(cfg, "federation_token", "tok"), setattr(cfg, "federation_name", "B"),
+    async def test_v3_transitive_two_hops(self):
+        c = await start(lambda cfg: (
+            setattr(cfg, "federation_allow", ["*"]),
+            setattr(cfg, "federation_name", "C"),
             setattr(cfg, "federation_transitive", 1),
-            setattr(cfg, "federate", [Peer(f"{c.addr[0]}:{c.addr[1]}", token="tok", name="C")]),
+        ))
+        b = await start(lambda cfg: (
+            setattr(cfg, "federation_allow", ["*"]),
+            setattr(cfg, "federation_name", "B"),
+            setattr(cfg, "federation_transitive", 1),
+            setattr(cfg, "federate", [peer_to(c, "C")]),
         ))
         a = await start(lambda cfg: (
-            setattr(cfg, "federation_token", "tok"), setattr(cfg, "federation_name", "A"),
+            setattr(cfg, "federation_allow", ["*"]),
+            setattr(cfg, "federation_name", "A"),
             setattr(cfg, "federation_transitive", 1),
-            setattr(cfg, "federate", [Peer(f"{b.addr[0]}:{b.addr[1]}", token="tok", name="B")]),
+            setattr(cfg, "federate", [peer_to(b, "B")]),
         ))
         try:
             # Direct punch needs every hop to know the next one.
-            b.fed.add_peer(Peer(f"{a.addr[0]}:{a.addr[1]}", token="tok", name="A"))
-            c.fed.add_peer(Peer(f"{b.addr[0]}:{b.addr[1]}", token="tok", name="B"))
+            b.fed.add_peer(peer_to(a, "A"))
+            c.fed.add_peer(peer_to(b, "B"))
             host, _ = await host_hub(c, session=41)
             try:
                 hubs = await list_hubs(a)
                 self.assertEqual(len(hubs), 1, "A sees C's hub two hops away")
+                remote = next(iter(a.fed.remote.values()))
+                self.assertEqual(remote.hops, 1)
+                self.assertEqual(remote.origin, c.identity.id)
+                self.assertIsNotNone(remote.ad, "transitive ads stay signed")
+                self.assertTrue(remote.ad.verify())
                 player, attach, host_pair, player_pair = await join_through(a, c, host, hubs[0][0])
                 player.writer.write(b"chain")
                 await player.writer.drain()
@@ -217,11 +246,12 @@ class FederationTests(unittest.IsolatedAsyncioTestCase):
             await b.close()
             await c.close()
 
-    async def test_presence_sync(self):
-        b = await start(lambda c: (setattr(c, "federation_token", "tok"), setattr(c, "federation_name", "B")))
-        a = await start(lambda c: (
-            setattr(c, "federation_token", "tok"), setattr(c, "federation_name", "A"),
-            setattr(c, "federate", [Peer(f"{b.addr[0]}:{b.addr[1]}", token="tok", name="B")]),
+    async def test_v3_presence_sync(self):
+        b = await start(lambda cfg: (setattr(cfg, "federation_allow", ["*"]), setattr(cfg, "federation_name", "B")))
+        a = await start(lambda cfg: (
+            setattr(cfg, "federation_allow", ["*"]),
+            setattr(cfg, "federation_name", "A"),
+            setattr(cfg, "federate", [peer_to(b, "B")]),
         ))
         try:
             await poll_presence(a, 0x11, [friend(0x22)])
@@ -231,25 +261,32 @@ class FederationTests(unittest.IsolatedAsyncioTestCase):
                 if await poll_presence(a, 0x11, [friend(0x22)]) == 1:
                     break
                 if asyncio.get_running_loop().time() > deadline:
-                    self.fail("A never saw B's player")
+                    self.fail("A never saw B's player over v3 presence")
                 await asyncio.sleep(0.25)
         finally:
             await a.close()
             await b.close()
 
-    async def test_auto_mesh_discovers_peers(self):
-        b = await start(lambda c: (setattr(c, "federation_token", "tok"), setattr(c, "federation_name", "B"),
-                                   setattr(c, "federation_auto", True)))
-        a = await start(lambda c: (setattr(c, "federation_token", "tok"), setattr(c, "federation_name", "A"),
-                                   setattr(c, "federation_auto", True),
-                                   setattr(c, "federate", [Peer(f"{b.addr[0]}:{b.addr[1]}", token="tok", name="B")])))
-        c = await start(lambda c: (setattr(c, "federation_token", "tok"), setattr(c, "federation_name", "C"),
-                                   setattr(c, "federation_auto", True),
-                                   setattr(c, "federate", [Peer(f"{b.addr[0]}:{b.addr[1]}", token="tok", name="B")])))
+    async def test_v3_auto_mesh_discovers_peers(self):
+        b = await start(lambda cfg: (
+            setattr(cfg, "federation_allow", ["*"]),
+            setattr(cfg, "federation_name", "B"),
+            setattr(cfg, "federation_auto", True),
+        ))
+        a = await start(lambda cfg: (
+            setattr(cfg, "federation_allow", ["*"]),
+            setattr(cfg, "federation_name", "A"),
+            setattr(cfg, "federation_auto", True),
+            setattr(cfg, "federate", [peer_to(b, "B")]),
+        ))
+        c = await start(lambda cfg: (
+            setattr(cfg, "federation_allow", ["*"]),
+            setattr(cfg, "federation_name", "C"),
+            setattr(cfg, "federation_auto", True),
+            setattr(cfg, "federate", [peer_to(b, "B")]),
+        ))
         try:
-            b.fed.add_peer(Peer(f"{a.addr[0]}:{a.addr[1]}", token="tok", name="A"))
-            b.fed.add_peer(Peer(f"{c.addr[0]}:{c.addr[1]}", token="tok", name="C"))
-            deadline = asyncio.get_running_loop().time() + 5
+            deadline = asyncio.get_running_loop().time() + 8
             while True:
                 await a.fed.gossip_once()
                 await c.fed.gossip_once()
@@ -258,6 +295,9 @@ class FederationTests(unittest.IsolatedAsyncioTestCase):
                 if asyncio.get_running_loop().time() > deadline:
                     self.fail(f"auto mesh did not form: A={len(a.fed.peers)} C={len(c.fed.peers)}")
                 await asyncio.sleep(0.1)
+            self.assertIn(c.identity.id, a.fed.introduced, "C was introduced by signed PEERS3")
+            self.assertIn(c.identity.id, a.cfg.federation_allow)
+            self.assertEqual(a.fed.candidates[c.identity.id].public, c.identity.public)
             host, _ = await host_hub(c, session=71)
             try:
                 self.assertEqual(len(await list_hubs(a)), 1)

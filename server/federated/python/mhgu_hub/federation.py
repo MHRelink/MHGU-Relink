@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
-import hmac
 import json
 import logging
 import os
@@ -12,8 +11,9 @@ import socket
 import struct
 import time
 import urllib.request
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
+from . import ads
 from . import protocol as P
 from .config import Peer
 from .identity import Identity, hex_bytes, identity_id, unhex
@@ -32,6 +32,7 @@ T_FED_PUNCH_ADDR = 52
 T_FED_PUNCH_ASK_EXT = 53
 T_FED_PUNCH_ADDR_EXT = 54
 T_FED_PEERS = 55
+T_FED_PEERS3 = P.T_FED_PEERS3
 
 
 @dataclass
@@ -40,6 +41,10 @@ class PeerState:
     name: str
     addr: str = ""
     url: str = ""
+    control: str = ""
+    public: bytes = b""
+    version: int = 0
+    degraded: bool = False
     last_ok: float = 0.0
     last_error: str = ""
     rtt_ms: int = 0
@@ -60,6 +65,7 @@ class RemoteHub:
     room: bytes
     created: float
     seen: float
+    ad: ads.HubAd | None = None
 
 
 @dataclass
@@ -160,6 +166,9 @@ class Federation:
         self.by_key: dict[tuple[str, int], int] = {}
         self.cache: dict[tuple[int, bytes], float] = {}
         self.candidates: dict[str, Candidate] = {}
+        # v3 trust: ids introduced by a trusted peer's signed PEERS3 list.
+        self.introduced: dict[str, ads.PeerAd] = {}
+        self.origin_keys: dict[str, bytes] = {}
         self.remote_presence: dict[bytes, RemotePresence] = {}
         self.punches: dict[tuple[int, int], PunchState] = {}
         self.presence_gen = 0
@@ -170,13 +179,20 @@ class Federation:
 
     # ---- peers ----------------------------------------------------------
 
-    def add_peer(self, cfg: Peer):
+    def add_peer(self, cfg: Peer) -> PeerState | None:
         if any((cfg.key and p.cfg.key == cfg.key) or (cfg.addr and p.cfg.addr == cfg.addr) for p in self.peers):
-            return
+            return None
         if not cfg.name:
             cfg.name = cfg.addr
         url = cfg.addr if cfg.addr.startswith(("http://", "https://")) else ""
-        self.peers.append(PeerState(cfg=cfg, name=cfg.name, url=url, addr="" if url else cfg.addr))
+        state = PeerState(cfg=cfg, name=cfg.name, url=url, addr="" if url else cfg.addr,
+                          control=cfg.control)
+        self.peers.append(state)
+        return state
+
+    @property
+    def allow_v2(self) -> bool:
+        return self.srv.cfg.federation_min_version <= 2
 
     def peer_tag(self, peer: PeerState) -> str:
         return peer.cfg.key or peer.name
@@ -187,7 +203,7 @@ class Federation:
         peer = self.peers[idx]
         if peer.url and (not peer.addr or time.monotonic() - peer.last_discover > 60):
             try:
-                server_id, endpoint, public = await asyncio.to_thread(fetch_well_known, peer.url)
+                server_id, endpoint, control, public = await asyncio.to_thread(fetch_well_known, peer.url)
             except Exception as exc:
                 peer.last_error = f"well-known: {exc}"
                 return None
@@ -195,7 +211,9 @@ class Federation:
                 peer.last_error = "well-known: the key does not match its id"
                 return None
             peer.addr = endpoint
+            peer.control = control or peer.control
             peer.cfg.key = server_id
+            peer.public = public
             peer.last_discover = time.monotonic()
             if peer.name == peer.url:
                 peer.name = server_id
@@ -204,12 +222,16 @@ class Federation:
             return None
         return peer
 
-    def _connect(self, peer: PeerState, timeout: float):
-        host, port = _resolve(peer.addr)
-        return asyncio.open_connection(host, port)
+    def _connect(self, addr: str, timeout: float, tls: bool = False):
+        host, port = _resolve(addr)
+        kwargs = {}
+        if tls:
+            kwargs["ssl"] = self.srv.tls.client_context()
+            kwargs["server_hostname"] = "mhgu-hub"
+        return asyncio.open_connection(host, port, **kwargs)
 
-    async def _open(self, peer: PeerState, timeout: float):
-        reader, writer = await asyncio.wait_for(self._connect(peer, timeout), timeout)
+    async def _open_tcp(self, addr: str, timeout: float, tls: bool = False):
+        reader, writer = await asyncio.wait_for(self._connect(addr, timeout, tls), timeout)
         sock = writer.get_extra_info("socket")
         if sock:
             try:
@@ -218,11 +240,121 @@ class Federation:
                 pass
         return reader, writer
 
+    def control_endpoint(self, peer: PeerState) -> str:
+        if peer.control:
+            return peer.control
+        if peer.cfg.control:
+            return peer.cfg.control
+        host, _ = _resolve(peer.addr or peer.cfg.addr, P.CONTROL_PORT)
+        return f"{host}:{P.CONTROL_PORT}"
+
+    def advertised_control(self) -> str:
+        if not self.srv.control_port:
+            return ""
+        if self.srv.cfg.advertise:
+            host = self.srv.cfg.advertise.rpartition(":")[0].strip("[]")
+        else:
+            host = self.srv.control_host
+            if host in ("", "0.0.0.0", "::"):
+                # Wildcard: let the receiver substitute our source IP (HELLO3/PEERS3).
+                game_host = self.srv.addr[0]
+                if game_host not in ("", "0.0.0.0", "::"):
+                    host = game_host
+                else:
+                    host = self.srv.control_host or "0.0.0.0"
+        return f"{host}:{self.srv.control_port}"
+
+    def well_known_control(self) -> str:
+        control = self.advertised_control()
+        if control.startswith(("0.0.0.0:", "::")):
+            control = "127.0.0.1:" + control.rpartition(":")[2]
+        return control
+
+    def _mark_version(self, peer: PeerState, version: int):
+        peer.version = version
+        peer.degraded = version < 3
+        self.srv.vlog(
+            "federation: %s (%s) using %s",
+            peer.name, peer.cfg.key or "?",
+            "v3 TLS control" if version >= 3 else "v2 plaintext (degraded)",
+        )
+
+    def touch_peer(self, ident: str, public: bytes, control: str = "", version: int = 3) -> PeerState | None:
+        """Update a configured peer from an inbound handshake (public key, control, version)."""
+        for peer in self.peers:
+            if peer.cfg.key == ident:
+                peer.public = public
+                if control:
+                    peer.control = control
+                peer.version = version
+                peer.degraded = version < 3
+                return peer
+        return None
+
+    # ---- connections ----------------------------------------------------
+
+    async def _open_control3(self, peer: PeerState, timeout: float):
+        reader, writer = await self._open_tcp(self.control_endpoint(peer), timeout, tls=True)
+        try:
+            await self.handshake_v3(reader, writer, peer, timeout)
+        except BaseException:
+            writer.close()
+            raise
+        self._mark_version(peer, 3)
+        return reader, writer, 3
+
+    async def _open_plain(self, peer: PeerState, timeout: float, version: int):
+        reader, writer = await self._open_tcp(peer.addr or peer.cfg.addr, timeout)
+        try:
+            if version >= 3:
+                await self.handshake_v3(reader, writer, peer, timeout)
+            else:
+                await self.handshake_v2(reader, writer, peer, timeout)
+        except BaseException:
+            writer.close()
+            raise
+        self._mark_version(peer, version)
+        return reader, writer, version
+
+    async def open_control(self, peer: PeerState, timeout: float):
+        """v3 control over TLS; v2 only when -federation-min-version allows it."""
+        if peer.version == 2:
+            return await self._open_plain(peer, timeout, 2)
+        try:
+            return await self._open_control3(peer, timeout)
+        except (OSError, asyncio.TimeoutError, asyncio.IncompleteReadError, ValueError, RemoteCode) as exc:
+            if peer.version >= 3 or not self.allow_v2:
+                raise
+            if not peer.cfg.key:
+                raise ValueError(f"{peer.name}: no v3 control ({exc}) and no identity for v2") from exc
+            self.srv.vlog("federation: %s: v3 control failed (%s); degrading to v2", peer.name, exc)
+            return await self._open_plain(peer, timeout, 2)
+
+    async def open_game(self, peer: PeerState, timeout: float):
+        """JOIN stays on the game port with a plaintext v3 identity handshake."""
+        if peer.version == 2:
+            return await self._open_plain(peer, timeout, 2)
+        try:
+            return await self._open_plain(peer, timeout, 3)
+        except (OSError, asyncio.TimeoutError, asyncio.IncompleteReadError, ValueError, RemoteCode) as exc:
+            if peer.version >= 3 or not self.allow_v2 or not peer.cfg.key:
+                raise
+            self.srv.vlog("federation: %s: v3 game handshake failed (%s); degrading to v2", peer.name, exc)
+            return await self._open_plain(peer, timeout, 2)
+
     # ---- client handshake ----------------------------------------------
 
-    async def handshake(self, reader, writer, peer: PeerState, timeout: float):
+    def _hello_tail(self) -> bytes:
+        ep = self.advertised_endpoint()
+        control = self.advertised_control()
+        if not ep and not control:
+            return b""
+        eb, cb = ep.encode()[:255], control.encode()[:255]
+        return bytes([len(eb)]) + eb + bytes([len(cb)]) + cb
+
+    async def handshake_v2(self, reader, writer, peer: PeerState, timeout: float):
         if not peer.cfg.key:
-            return await self._handshake_v1(reader, writer, peer, timeout)
+            raise ValueError(f"{peer.name}: federation v2 needs an ed25519 identity, not a shared token")
         me = self.identity
         client = os.urandom(P.FED_NONCE)
         name = self.srv.cfg.federation_name.encode()[:64]
@@ -264,79 +396,81 @@ class Federation:
             raise RemoteCode(struct.unpack("<I", payload[:4])[0])
         if typ != P.T_FED_OK:
             raise ValueError("federation identity refused")
+        peer.public = b_pub
+        peer.cfg.key = b_id
 
-    async def _handshake_v1(self, reader, writer, peer: PeerState, timeout: float):
+    async def handshake_v3(self, reader, writer, peer: PeerState, timeout: float):
+        me = self.identity
         client = os.urandom(P.FED_NONCE)
         name = self.srv.cfg.federation_name.encode()[:64]
-        hello = P.FED_MAGIC + struct.pack("<H", P.FED_VERSION) + bytes([len(name)]) + name + client
-        ep = self.advertised_endpoint()
-        if ep:
-            eb = ep.encode()[:255]
-            hello += bytes([len(eb)]) + eb
-        await P.write_frame(writer, P.frame(P.T_FED_HELLO, hello))
+        hello = (
+            P.FED_MAGIC
+            + struct.pack("<H", P.FED_VERSION3)
+            + bytes([len(me.id)])
+            + me.id.encode()
+            + me.public
+            + bytes([len(name)])
+            + name
+            + client
+            + self._hello_tail()
+        )
+        await P.write_frame(writer, P.frame(P.T_FED_HELLO3, hello))
         typ, payload = await asyncio.wait_for(P.read_frame(reader, P.FED_MAX_FRAME), timeout)
         if typ == P.T_ERROR and len(payload) >= 4:
             raise RemoteCode(struct.unpack("<I", payload[:4])[0])
-        if typ != P.T_FED_CHALLENGE or len(payload) < P.FED_NONCE:
-            raise ValueError("not a federation challenge")
-        server_nonce = payload[: P.FED_NONCE]
-        mac = hmac.new(peer.cfg.token.encode(), P.FED_AUTH_SALT + client + server_nonce, hashlib.sha256).digest()
-        await P.write_frame(writer, P.frame(P.T_FED_AUTH, mac))
+        if typ != P.T_FED_CHALLENGE3 or len(payload) < 1 + 32 + P.FED_NONCE + 64:
+            raise ValueError("not a v3 identity challenge")
+        il = payload[0]
+        if len(payload) < 1 + il + 32 + P.FED_NONCE + 64:
+            raise ValueError("short v3 identity challenge")
+        b_id = payload[1 : 1 + il].decode()
+        b_pub = payload[1 + il : 1 + il + 32]
+        b_nonce = payload[1 + il + 32 : 1 + il + 32 + P.FED_NONCE]
+        sig_b = payload[1 + il + 32 + P.FED_NONCE : 1 + il + 32 + P.FED_NONCE + 64]
+        if identity_id(b_pub) != b_id:
+            raise ValueError("the peer's v3 identity does not match its key")
+        if peer.cfg.key and peer.cfg.key != b_id:
+            raise ValueError("the peer's identity is not the one expected")
+        parts = (P.FED_AUTH3_SALT, b_pub, me.public, client, b_nonce, b_id.encode(), me.id.encode())
+        if not Identity.verify(b_pub, sig_b, *parts):
+            raise ValueError("the peer's v3 identity signature is invalid")
+        await P.write_frame(writer, P.frame(P.T_FED_AUTH3, me.sign(*parts)))
         typ, payload = await asyncio.wait_for(P.read_frame(reader, P.FED_MAX_FRAME), timeout)
         if typ == P.T_ERROR and len(payload) >= 4:
             raise RemoteCode(struct.unpack("<I", payload[:4])[0])
         if typ != P.T_FED_OK:
-            raise ValueError("federation auth refused")
+            raise ValueError("federation v3 identity refused")
+        peer.public = b_pub
+        peer.cfg.key = b_id
 
     # ---- server handshake ----------------------------------------------
 
-    async def serve_peer(self, conn, typ: int, payload: bytes):
+    async def serve_peer(self, conn, typ: int, payload: bytes, tls: bool = False):
         try:
             if typ == P.T_FED_HELLO2:
+                if not self.allow_v2:
+                    self.srv.note(
+                        f"federation: refused v2 peer {conn.ip} "
+                        f"(-federation-min-version {self.srv.cfg.federation_min_version})"
+                    )
+                    await P.send_error(conn.writer, P.ERR_VERSION)
+                    return
                 await self._serve_peer2(conn, payload)
+            elif typ == P.T_FED_HELLO:
+                version = P.hello_version(payload)
+                if version == P.FED_VERSION3:
+                    await self._serve_peer3(conn, payload, tls)
+                else:
+                    # v1 and any stray v2 payload in a HELLO frame are refused outright.
+                    await P.send_error(conn.writer, P.ERR_VERSION)
             else:
-                await self._serve_peer1(conn, payload)
+                await P.send_error(conn.writer, P.ERR_BAD_REQ)
         except (ConnectionError, asyncio.IncompleteReadError, OSError):
             pass
         except Exception:
             log.exception("federation peer error from %s", conn.ip)
         finally:
             await conn.close()
-
-    async def _serve_peer1(self, conn, payload: bytes):
-        if len(payload) < 7 + P.FED_NONCE or payload[:4] != P.FED_MAGIC:
-            await P.send_error(conn.writer, P.ERR_BAD_REQ)
-            return
-        if struct.unpack("<H", payload[4:6])[0] != P.FED_VERSION:
-            await P.send_error(conn.writer, P.ERR_VERSION)
-            return
-        if not self.srv.cfg.federation_token:
-            await P.send_error(conn.writer, P.ERR_FED_AUTH)
-            return
-        nl = payload[6]
-        if len(payload) < 7 + nl + P.FED_NONCE:
-            await P.send_error(conn.writer, P.ERR_BAD_REQ)
-            return
-        client = payload[7 + nl : 7 + nl + P.FED_NONCE]
-        server_nonce = os.urandom(P.FED_NONCE)
-        await P.write_frame(conn.writer, P.frame(P.T_FED_CHALLENGE, server_nonce))
-        at, ap = await asyncio.wait_for(P.read_frame(conn.reader, P.FED_MAX_FRAME), self.srv.cfg.handshake)
-        if at != P.T_FED_AUTH or len(ap) < P.FED_MAC:
-            await P.send_error(conn.writer, P.ERR_FED_AUTH)
-            return
-        want = hmac.new(
-            self.srv.cfg.federation_token.encode(), P.FED_AUTH_SALT + client + server_nonce, hashlib.sha256
-        ).digest()
-        if not hmac.compare_digest(ap[: P.FED_MAC], want):
-            await P.send_error(conn.writer, P.ERR_FED_AUTH)
-            return
-        await P.write_frame(conn.writer, P.frame(P.T_FED_OK))
-        name = payload[7 : 7 + nl].decode("utf-8", "replace")
-        ep = parse_hello_endpoint(payload, 7 + nl + P.FED_NONCE)
-        if ep:
-            self.auto_add_inbound(Peer(normalize_endpoint(ep, conn.ip), token=self.srv.cfg.federation_token,
-                                       name=name or conn.ip))
-        await self.serve_requests(conn, name or conn.ip)
 
     async def _serve_peer2(self, conn, payload: bytes):
         if len(payload) < 4 + 2 + 1 + 32 + 1 + P.FED_NONCE or payload[:4] != P.FED_MAGIC:
@@ -389,19 +523,101 @@ class Federation:
             await P.send_error(conn.writer, P.ERR_FED_AUTH)
             return
         await P.write_frame(conn.writer, P.frame(P.T_FED_OK))
-        ep = parse_hello_endpoint(payload, at + P.FED_NONCE)
+        ep, _control = P.parse_hello_strings(payload, at + P.FED_NONCE)
         if ep:
-            self.auto_add_inbound(Peer(normalize_endpoint(ep, conn.ip), name=peer_name, key=peer_id))
+            self.auto_add_inbound(Peer(normalize_endpoint(ep, conn.ip), name=peer_name, key=peer_id),
+                                  public=peer_pub, version=2)
+        self.touch_peer(peer_id, peer_pub, version=2)
         if peer_name:
-            self.srv.vlog("federation: %s (%s) authenticated from %s", peer_name, peer_id, conn.ip)
-        await self.serve_requests(conn, peer_id)
+            self.srv.vlog("federation: %s (%s) authenticated over v2 plaintext from %s", peer_name, peer_id, conn.ip)
+        await self.serve_requests(conn, peer_id, version=2, via_tls=False)
 
-    async def serve_requests(self, conn, peer_tag: str):
+    async def _serve_peer3(self, conn, payload: bytes, tls: bool):
+        if len(payload) < 7 + P.FED_NONCE or payload[:4] != P.FED_MAGIC:
+            await P.send_error(conn.writer, P.ERR_BAD_REQ)
+            return
+        if struct.unpack("<H", payload[4:6])[0] != P.FED_VERSION3:
+            await P.send_error(conn.writer, P.ERR_VERSION)
+            return
+        il = payload[6]
+        at = 7
+        if len(payload) < at + il + 32 + 1 + P.FED_NONCE:
+            await P.send_error(conn.writer, P.ERR_BAD_REQ)
+            return
+        peer_id = payload[at : at + il].decode("utf-8", "replace")
+        at += il
+        peer_pub = payload[at : at + 32]
+        at += 32
+        nl = payload[at]
+        at += 1
+        if len(payload) < at + nl + P.FED_NONCE:
+            await P.send_error(conn.writer, P.ERR_BAD_REQ)
+            return
+        peer_name = payload[at : at + nl].decode("utf-8", "replace")
+        at += nl
+        peer_nonce = payload[at : at + P.FED_NONCE]
+        at += P.FED_NONCE
+        if identity_id(peer_pub) != peer_id:
+            await P.send_error(conn.writer, P.ERR_FED_AUTH)
+            return
+        allowed = any(a == "*" or a == peer_id for a in self.srv.cfg.federation_allow)
+        if not allowed:
+            self.srv.note(f"federation: refused v3 identity {peer_id} (not in -federation-allow)")
+            await P.send_error(conn.writer, P.ERR_FED_AUTH)
+            return
+        server_nonce = os.urandom(P.FED_NONCE)
+        parts = (P.FED_AUTH3_SALT, self.identity.public, peer_pub, peer_nonce, server_nonce,
+                 self.identity.id.encode(), peer_id.encode())
+        challenge = (
+            bytes([len(self.identity.id)])
+            + self.identity.id.encode()
+            + self.identity.public
+            + server_nonce
+            + self.identity.sign(*parts)
+        )
+        await P.write_frame(conn.writer, P.frame(P.T_FED_CHALLENGE3, challenge))
+        rt, ap = await asyncio.wait_for(P.read_frame(conn.reader, P.FED_MAX_FRAME), self.srv.cfg.handshake)
+        if rt != P.T_FED_AUTH3 or len(ap) < 64:
+            await P.send_error(conn.writer, P.ERR_FED_AUTH)
+            return
+        if not Identity.verify(peer_pub, ap[:64], *parts):
+            await P.send_error(conn.writer, P.ERR_FED_AUTH)
+            return
+        await P.write_frame(conn.writer, P.frame(P.T_FED_OK))
+        ep, control = P.parse_hello_strings(payload, at)
+        if ep:
+            control = normalize_endpoint(control, conn.ip) if control else ""
+            self.auto_add_inbound(
+                Peer(normalize_endpoint(ep, conn.ip), name=peer_name, key=peer_id, control=control),
+                public=peer_pub, version=3,
+            )
+        self.touch_peer(peer_id, peer_pub, control, 3)
+        if peer_name:
+            self.srv.vlog(
+                "federation: %s (%s) authenticated over %s from %s",
+                peer_name, peer_id, "v3 TLS control" if tls else "v3 game port", conn.ip,
+            )
+        await self.serve_requests(conn, peer_id, version=3, via_tls=tls)
+
+    async def serve_requests(self, conn, peer_tag: str, version: int = 2, via_tls: bool = False):
         try:
             typ, payload = await asyncio.wait_for(
                 P.read_frame(conn.reader, P.FED_MAX_FRAME), self.srv.cfg.handshake
             )
         except (asyncio.TimeoutError, asyncio.IncompleteReadError, ValueError):
+            return
+        v3 = version >= 3
+        if v3 and not via_tls:
+            # The v3 game port carries JOIN/JOIN_EXT only; everything else is TLS control.
+            if typ == P.T_FED_JOIN:
+                await self._serve_join(conn, peer_tag, payload)
+            elif typ == P.T_FED_JOIN_EXT:
+                await self._serve_join_ext(conn, peer_tag, payload, version)
+            else:
+                await P.send_error(conn.writer, P.ERR_VERSION)
+            return
+        if v3 and typ in (P.T_FED_JOIN, P.T_FED_JOIN_EXT):
+            await P.send_error(conn.writer, P.ERR_BAD_REQ)
             return
         if typ == P.T_FED_PRESENCE:
             if not self.srv.cfg.federation_presence or payload:
@@ -430,13 +646,17 @@ class Federation:
             if not self.srv.allow_request(conn.ip):
                 await P.send_error(conn.writer, P.ERR_BUSY)
                 return
-            await P.write_frame(conn.writer, P.frame(P.T_FED_HUBS, P.encode_hubs(self.local_hubs(payload[:16]))))
+            if v3:
+                body = ads.encode_hubs3(self.local_hub_ads(payload[:16]))
+                await P.write_frame(conn.writer, P.frame(P.T_FED_HUBS3, body))
+            else:
+                await P.write_frame(conn.writer, P.frame(P.T_FED_HUBS, P.encode_hubs(self.local_hubs(payload[:16]))))
         elif typ == P.T_FED_LIST_EXT:
-            await self._serve_list_ext(conn, payload)
+            await self._serve_list_ext(conn, payload, version)
         elif typ == P.T_FED_JOIN:
             await self._serve_join(conn, peer_tag, payload)
         elif typ == P.T_FED_JOIN_EXT:
-            await self._serve_join_ext(conn, peer_tag, payload)
+            await self._serve_join_ext(conn, peer_tag, payload, version)
         elif typ == P.T_FED_FIND:
             if len(payload) < P.CODE_LEN:
                 await P.send_error(conn.writer, P.ERR_BAD_REQ)
@@ -444,7 +664,13 @@ class Federation:
             if not self.srv.allow_request(conn.ip):
                 await P.send_error(conn.writer, P.ERR_BUSY)
                 return
-            await P.write_frame(conn.writer, P.frame(P.T_FED_HUBS, P.encode_hubs(self.local_code(payload[: P.CODE_LEN]))))
+            if v3:
+                body = ads.encode_hubs3(self.local_code_ads(payload[: P.CODE_LEN]))
+                await P.write_frame(conn.writer, P.frame(P.T_FED_HUBS3, body))
+            else:
+                await P.write_frame(
+                    conn.writer, P.frame(P.T_FED_HUBS, P.encode_hubs(self.local_code(payload[: P.CODE_LEN])))
+                )
         elif typ in (T_FED_PUNCH_ASK, T_FED_PUNCH_ASK_EXT):
             if len(payload) < 12:
                 await P.send_error(conn.writer, P.ERR_BAD_REQ)
@@ -453,11 +679,15 @@ class Federation:
             ext = typ == T_FED_PUNCH_ASK_EXT and len(payload) >= 14
             hops, back = (payload[12], payload[13]) if ext else (0, 0)
             await self._serve_punch_ask(conn, peer_tag, (pair, secret), ext, hops, back)
-        elif typ == T_FED_PEERS:
+        elif typ in (T_FED_PEERS, T_FED_PEERS3):
             if payload:
                 await P.send_error(conn.writer, P.ERR_BAD_REQ)
                 return
-            await P.write_frame(conn.writer, P.frame(T_FED_PEERS, self.encode_peer_list(self.peer_list(peer_tag))))
+            if v3 or typ == T_FED_PEERS3:
+                body = ads.encode_peers3(self.peer_ads(peer_tag))
+                await P.write_frame(conn.writer, P.frame(P.T_FED_PEERS3_SIG, ads.sign_peers3(self.identity, body)))
+            else:
+                await P.write_frame(conn.writer, P.frame(T_FED_PEERS, self.encode_peer_list(self.peer_list(peer_tag))))
         elif typ in (T_FED_PUNCH_ADDR, T_FED_PUNCH_ADDR_EXT):
             if len(payload) < 26:
                 await P.send_error(conn.writer, P.ERR_BAD_REQ)
@@ -469,11 +699,11 @@ class Federation:
             hops, back = (payload[26], payload[27]) if ext else (0, 0)
             await self._serve_punch_addr(conn, peer_tag, (pair, secret), addr, dkey, ext, hops, back)
         elif typ == P.T_FED_FIND_EXT:
-            await self._serve_find_ext(conn, payload)
+            await self._serve_find_ext(conn, payload, version)
         else:
             await P.send_error(conn.writer, P.ERR_BAD_REQ)
 
-    async def _serve_list_ext(self, conn, payload: bytes):
+    async def _serve_list_ext(self, conn, payload: bytes, version: int = 2):
         if len(payload) < 20:
             await P.send_error(conn.writer, P.ERR_BAD_REQ)
             return
@@ -496,8 +726,15 @@ class Federation:
                 return
             path.append(payload[at : at + length].decode("utf-8", "replace"))
             at += length
-        hubs = await self.list_ext_hubs(room, depth, path)
-        await P.write_frame(conn.writer, P.frame(P.T_FED_HUBS_EXT, P.encode_hubs_ext(hubs)))
+        hubs = await self.list_ext_hubs(room, depth, path, version)
+        await self._write_hubs_ext(conn.writer, version, hubs)
+
+    async def _write_hubs_ext(self, writer, version: int, hubs: list[P.RawHub]):
+        if version >= 3:
+            signed = [h.ad for h in hubs if h.ad is not None]
+            await P.write_frame(writer, P.frame(P.T_FED_HUBS_EXT3, ads.encode_hubs3(signed)))
+        else:
+            await P.write_frame(writer, P.frame(P.T_FED_HUBS_EXT, P.encode_hubs_ext(hubs)))
 
     async def _serve_join(self, conn, peer_tag: str, payload: bytes):
         if len(payload) < 27:
@@ -520,7 +757,7 @@ class Federation:
             else:
                 await P.send_error(conn.writer, P.ERR_NOT_FOUND)
 
-    async def _serve_join_ext(self, conn, peer_tag: str, payload: bytes):
+    async def _serve_join_ext(self, conn, peer_tag: str, payload: bytes, version: int = 2):
         if len(payload) < 20 + 8 + 1 + P.CODE_LEN:
             await P.send_error(conn.writer, P.ERR_BAD_REQ)
             return
@@ -550,17 +787,18 @@ class Federation:
             return
         remote = self.find_by_origin(origin, hub_id)
         if remote is None and self.srv.cfg.federation_transitive > 0:
-            await self.list_ext_hubs(room, self.srv.cfg.federation_transitive, [self.identity.id])
+            await self.list_ext_hubs(room, self.srv.cfg.federation_transitive, [self.identity.id], version)
             remote = self.find_by_origin(origin, hub_id)
             if remote is None and code is not None:
-                await self.find_ext_hubs(code[: P.CODE_LEN], self.srv.cfg.federation_transitive, [self.identity.id])
+                await self.find_ext_hubs(code[: P.CODE_LEN], self.srv.cfg.federation_transitive,
+                                         [self.identity.id], version)
                 remote = self.find_by_origin(origin, hub_id)
         if remote:
             await self.federated_join(conn, remote, room, link_proto, code, hops - 1, True, self.peer_index(peer_tag))
         else:
             await P.send_error(conn.writer, P.ERR_NOT_FOUND)
 
-    async def _serve_find_ext(self, conn, payload: bytes):
+    async def _serve_find_ext(self, conn, payload: bytes, version: int = 2):
         if len(payload) < 10:
             await P.send_error(conn.writer, P.ERR_BAD_REQ)
             return
@@ -583,8 +821,8 @@ class Federation:
                 return
             path.append(payload[at : at + length].decode("utf-8", "replace"))
             at += length
-        hubs = await self.find_ext_hubs(code, depth, path)
-        await P.write_frame(conn.writer, P.frame(P.T_FED_HUBS_EXT, P.encode_hubs_ext(hubs)))
+        hubs = await self.find_ext_hubs(code, depth, path, version)
+        await self._write_hubs_ext(conn.writer, version, hubs)
 
     # ---- local hubs -----------------------------------------------------
 
@@ -603,6 +841,24 @@ class Federation:
             return []
         return [P.RawHub(hub.id, hub.link_proto, hub.code, hub.info, self.identity.id, 0)]
 
+    def sign_hub(self, hub, hops: int = 0) -> ads.HubAd:
+        return ads.HubAd.create(self.identity, hub.room, hub.id, hub.link_proto, hub.code, hub.info, hops=hops)
+
+    def local_hub_ads(self, room: bytes) -> list[ads.HubAd]:
+        out = []
+        for hub in self.srv.hubs.values():
+            if hub.room == room and self.srv.settings.serves(hub.link_proto):
+                out.append(self.sign_hub(hub))
+                if len(out) >= P.FED_HUBS_MAX:
+                    break
+        return out
+
+    def local_code_ads(self, code: bytes) -> list[ads.HubAd]:
+        hub = self.srv.codes.get(code)
+        if hub is None or not self.srv.settings.serves(hub.link_proto):
+            return []
+        return [self.sign_hub(hub)]
+
     # ---- remote hub cache ----------------------------------------------
 
     def _alias_for(self, origin: str, hub_id: int, avoid: set[int]) -> int:
@@ -615,7 +871,28 @@ class Federation:
         self.by_key[key] = alias
         return alias
 
-    def ingest(self, peer: int, room: bytes, hubs: list[P.RawHub], rtt_ms: int, err: str | None, avoid: set[int]):
+    def origin_trusted(self, origin: str, peer: int) -> bool:
+        """v3 trust model: allow list, a direct peer's own ads, or a signed PEERS3 intro."""
+        if not origin or origin == self.identity.id:
+            return False
+        allow = self.srv.cfg.federation_allow
+        if "*" in allow or origin in allow:
+            return True
+        if origin in self.introduced:
+            return True
+        if 0 <= peer < len(self.peers):
+            if self.peers[peer].cfg.key == origin:
+                return True
+            # Unsigned v2 advertisements were already vouched for by the v2 peer itself.
+            return False
+        return False
+
+    @staticmethod
+    def raw_from_ad(ad: ads.HubAd) -> P.RawHub:
+        return P.RawHub(ad.hub_id, ad.link_proto, ad.code, ad.info, ad.origin, ad.hops, ad)
+
+    def ingest(self, peer: int, room: bytes, hubs: list[P.RawHub], rtt_ms: int, err: str | None,
+               avoid: set[int], version: int = 2):
         now = time.monotonic()
         if 0 <= peer < len(self.peers):
             st = self.peers[peer]
@@ -628,15 +905,25 @@ class Federation:
                 st.last_error = ""
                 st.hubs = len(hubs)
         self.cache[(peer, room)] = now
-        keep = {h.id for h in hubs}
-        for alias, r in list(self.remote.items()):
-            if r.peer == peer and r.room == room and r.id not in keep:
-                del self.remote[alias]
+        accepted = []
         for h in hubs:
             origin = h.origin
             if not origin and 0 <= peer < len(self.peers):
                 origin = self.peers[peer].cfg.key or self.peers[peer].name
-            alias = self._alias_for(origin, h.id, avoid)
+            if version >= 3 and (h.ad is None or not h.ad.verify()):
+                self.srv.vlog("federation: dropped invalid signed hub ad %016x", h.id)
+                continue
+            if version >= 3 and not self.origin_trusted(origin, peer):
+                self.srv.vlog("federation: dropped hub ad from untrusted origin %s", origin)
+                continue
+            h.origin = origin
+            accepted.append(h)
+        keep = {h.id for h in accepted}
+        for alias, r in list(self.remote.items()):
+            if r.peer == peer and r.room == room and r.id not in keep:
+                del self.remote[alias]
+        for h in accepted:
+            alias = self._alias_for(h.origin, h.id, avoid)
             old = self.remote.get(alias)
             if old is not None:
                 if old.hops < h.hops:
@@ -645,16 +932,20 @@ class Federation:
                 created = old.created
             else:
                 created = now
-            self.remote[alias] = RemoteHub(alias, peer, origin, h.hops, h.id, h.link_proto, h.code,
-                                           h.info, room, created, now)
+            self.remote[alias] = RemoteHub(alias, peer, h.origin, h.hops, h.id, h.link_proto, h.code,
+                                           h.info, room, created, now, h.ad)
 
-    def ingest_find(self, peer: int, hubs: list[P.RawHub], avoid: set[int]) -> list[int]:
+    def ingest_find(self, peer: int, hubs: list[P.RawHub], avoid: set[int], version: int = 2) -> list[int]:
         now = time.monotonic()
         out = []
         for h in hubs:
             origin = h.origin
             if not origin and 0 <= peer < len(self.peers):
                 origin = self.peers[peer].cfg.key or self.peers[peer].name
+            if version >= 3 and (not self.origin_trusted(origin, peer) or h.ad is None or not h.ad.verify()):
+                self.srv.vlog("federation: dropped find ad from untrusted origin %s", origin)
+                continue
+            h.origin = origin
             alias = self._alias_for(origin, h.id, avoid)
             old = self.remote.get(alias)
             if old is not None:
@@ -666,7 +957,7 @@ class Federation:
             else:
                 created = now
             self.remote[alias] = RemoteHub(alias, peer, origin, h.hops, h.id, h.link_proto, h.code,
-                                           h.info, b"\0" * 16, created, now)
+                                           h.info, b"\0" * 16, created, now, h.ad)
             out.append(alias)
         return out
 
@@ -725,11 +1016,12 @@ class Federation:
         done, pending = await asyncio.wait(tasks, timeout=timeout)
         for task in done:
             idx = tasks[task]
+            version = self.peers[idx].version if idx < len(self.peers) else 2
             try:
                 hubs, rtt = task.result()
-                self.ingest(idx, room, hubs, rtt, None, avoid)
+                self.ingest(idx, room, hubs, rtt, None, avoid, version)
             except Exception as exc:
-                self.ingest(idx, room, [], 0, str(exc), avoid)
+                self.ingest(idx, room, [], 0, str(exc), avoid, version)
         for task in pending:
             task.cancel()
         for task in pending:
@@ -809,41 +1101,43 @@ class Federation:
     # ---- federation requests -------------------------------------------
 
     async def list_peer(self, peer: PeerState, room: bytes, timeout: float = REQUEST_TIMEOUT):
-        reader, writer = await self._open(peer, timeout)
-        conn = _Outbound(reader, writer)
+        reader, writer, version = await self.open_control(peer, timeout)
         try:
-            await self.handshake(reader, writer, peer, timeout)
             await P.write_frame(writer, P.frame(P.T_FED_LIST, room + struct.pack("<H", 4)))
             typ, payload = await asyncio.wait_for(P.read_frame(reader, P.FED_MAX_FRAME), timeout)
             if typ == P.T_ERROR and len(payload) >= 4:
                 raise RemoteCode(struct.unpack("<I", payload[:4])[0])
+            if version >= 3:
+                if typ != P.T_FED_HUBS3:
+                    raise ValueError("not a signed v3 hubs answer")
+                return [self.raw_from_ad(ad) for ad in ads.parse_hubs3(payload)]
             if typ != P.T_FED_HUBS:
                 raise ValueError("not a federation hubs answer")
             return P.parse_hubs(payload)
         finally:
-            await conn.close()
+            writer.close()
 
     async def find_peer(self, peer: PeerState, code: bytes, timeout: float = REQUEST_TIMEOUT):
-        reader, writer = await self._open(peer, timeout)
-        conn = _Outbound(reader, writer)
+        reader, writer, version = await self.open_control(peer, timeout)
         try:
-            await self.handshake(reader, writer, peer, timeout)
             await P.write_frame(writer, P.frame(P.T_FED_FIND, code))
             typ, payload = await asyncio.wait_for(P.read_frame(reader, P.FED_MAX_FRAME), timeout)
             if typ == P.T_ERROR and len(payload) >= 4:
                 raise RemoteCode(struct.unpack("<I", payload[:4])[0])
+            if version >= 3:
+                if typ != P.T_FED_HUBS3:
+                    raise ValueError("not a signed v3 find answer")
+                return [self.raw_from_ad(ad) for ad in ads.parse_hubs3(payload)]
             if typ != P.T_FED_HUBS:
                 raise ValueError("not a federation hubs answer")
             return P.parse_hubs(payload)
         finally:
-            await conn.close()
+            writer.close()
 
     async def list_ext(self, peer: PeerState, room: bytes, depth: int, path: list[str], timeout: float):
         timeout = self.ext_timeout(depth) + 0.3
-        reader, writer = await self._open(peer, timeout)
-        conn = _Outbound(reader, writer)
+        reader, writer, version = await self.open_control(peer, timeout)
         try:
-            await self.handshake(reader, writer, peer, timeout)
             req = bytearray(room + struct.pack("<H", 4) + bytes([depth, min(len(path), 255)]))
             for item in path[:255]:
                 b = item.encode()[:255]
@@ -853,10 +1147,14 @@ class Federation:
             typ, payload = await asyncio.wait_for(P.read_frame(reader, P.FED_MAX_FRAME), timeout)
             if typ == P.T_ERROR and len(payload) >= 4:
                 code = struct.unpack("<I", payload[:4])[0]
-                if code in (P.ERR_BAD_REQ, P.ERR_VERSION):
-                    await conn.close()
+                if code in (P.ERR_BAD_REQ, P.ERR_VERSION) and version < 3:
+                    writer.close()
                     return await self.list_peer(peer, room, timeout)
                 raise RemoteCode(code)
+            if version >= 3:
+                if typ != P.T_FED_HUBS_EXT3:
+                    raise ValueError("not a signed v3 extended hubs answer")
+                return [self.raw_from_ad(ad) for ad in ads.parse_hubs3(payload)]
             if typ != P.T_FED_HUBS_EXT:
                 raise ValueError("not an extended hubs answer")
             tag = self.peer_tag(peer)
@@ -867,14 +1165,12 @@ class Federation:
                     h.hops = 0
             return hubs
         finally:
-            await conn.close()
+            writer.close()
 
     async def find_ext(self, peer: PeerState, code: bytes, depth: int, path: list[str], timeout: float):
         timeout = self.ext_timeout(depth) + 0.3
-        reader, writer = await self._open(peer, timeout)
-        conn = _Outbound(reader, writer)
+        reader, writer, version = await self.open_control(peer, timeout)
         try:
-            await self.handshake(reader, writer, peer, timeout)
             req = bytearray(code + bytes([depth, min(len(path), 255)]))
             for item in path[:255]:
                 b = item.encode()[:255]
@@ -884,10 +1180,14 @@ class Federation:
             typ, payload = await asyncio.wait_for(P.read_frame(reader, P.FED_MAX_FRAME), timeout)
             if typ == P.T_ERROR and len(payload) >= 4:
                 err = struct.unpack("<I", payload[:4])[0]
-                if err in (P.ERR_BAD_REQ, P.ERR_VERSION):
-                    await conn.close()
+                if err in (P.ERR_BAD_REQ, P.ERR_VERSION) and version < 3:
+                    writer.close()
                     return await self.find_peer(peer, code, timeout)
                 raise RemoteCode(err)
+            if version >= 3:
+                if typ != P.T_FED_HUBS_EXT3:
+                    raise ValueError("not a signed v3 extended find answer")
+                return [self.raw_from_ad(ad) for ad in ads.parse_hubs3(payload)]
             if typ != P.T_FED_HUBS_EXT:
                 raise ValueError("not an extended find answer")
             tag = self.peer_tag(peer)
@@ -898,13 +1198,12 @@ class Federation:
                     h.hops = 0
             return hubs
         finally:
-            await conn.close()
+            writer.close()
 
     async def join_peer(self, peer: PeerState, room: bytes, link_proto: int, hub_id: int,
                         code: bytes | None, timeout: float):
-        reader, writer = await self._open(peer, REQUEST_TIMEOUT)
+        reader, writer, _version = await self.open_game(peer, REQUEST_TIMEOUT)
         try:
-            await self.handshake(reader, writer, peer, REQUEST_TIMEOUT)
             c8 = (code or b"")[: P.CODE_LEN].ljust(P.CODE_LEN, b"\0")
             req = room + struct.pack("<H", link_proto) + P.u64(hub_id) + bytes([1 if code else 0]) + c8
             await P.write_frame(writer, P.frame(P.T_FED_JOIN, req))
@@ -921,9 +1220,8 @@ class Federation:
 
     async def join_ext_peer(self, peer: PeerState, room: bytes, link_proto: int, origin: str,
                             hub_id: int, code: bytes | None, hops: int, timeout: float):
-        reader, writer = await self._open(peer, timeout)
+        reader, writer, _version = await self.open_game(peer, timeout)
         try:
-            await self.handshake(reader, writer, peer, timeout)
             ob = origin.encode()[:255]
             c8 = (code or b"")[: P.CODE_LEN].ljust(P.CODE_LEN, b"\0")
             req = (room + struct.pack("<H", link_proto) + bytes([hops, len(ob)]) + ob
@@ -1013,8 +1311,15 @@ class Federation:
     def ext_timeout(self, depth: int) -> float:
         return min(REQUEST_TIMEOUT * (depth + 2), 10.0)
 
-    async def list_ext_hubs(self, room: bytes, depth: int, path: list[str]) -> list[P.RawHub]:
-        local = self.local_hubs(room)
+    @staticmethod
+    def _local_for(version: int, raw: list[P.RawHub], signed: list[ads.HubAd]) -> list[P.RawHub]:
+        if version >= 3:
+            return [Federation.raw_from_ad(ad) for ad in signed]
+        return raw
+
+    async def list_ext_hubs(self, room: bytes, depth: int, path: list[str],
+                            version: int = 2) -> list[P.RawHub]:
+        local = self._local_for(version, self.local_hubs(room), self.local_hub_ads(room))
         maximum = self.srv.cfg.federation_transitive
         if depth == 0 or maximum == 0 or self.identity.id in path:
             return local
@@ -1044,18 +1349,23 @@ class Federation:
                 break
             for task in done:
                 idx = tasks.pop(task)
+                peer_version = self.peers[idx].version if idx < len(self.peers) else version
                 try:
                     hubs = task.result()
                 except Exception:
                     continue
                 if not hubs:
                     continue
-                self.ingest(idx, room, hubs, 0, None, avoid)
+                self.ingest(idx, room, hubs, 0, None, avoid, peer_version)
                 tag = self.peer_tag(self.peers[idx]) if idx < len(self.peers) else ""
                 for h in hubs:
                     if not h.origin:
                         h.origin = tag
+                    if version >= 3 and h.ad is None:
+                        continue
                     h.hops += 1
+                    if h.ad is not None:
+                        h.ad = replace(h.ad, hops=h.hops)
                     if h.hops > maximum or (h.origin, h.id) in seen:
                         continue
                     seen.add((h.origin, h.id))
@@ -1073,8 +1383,9 @@ class Federation:
             raise ValueError("peer not resolved")
         return await self.list_ext(peer, room, depth, path, self.ext_timeout(depth) + 0.3)
 
-    async def find_ext_hubs(self, code: bytes, depth: int, path: list[str]) -> list[P.RawHub]:
-        local = self.local_code(code)
+    async def find_ext_hubs(self, code: bytes, depth: int, path: list[str],
+                            version: int = 2) -> list[P.RawHub]:
+        local = self._local_for(version, self.local_code(code), self.local_code_ads(code))
         maximum = self.srv.cfg.federation_transitive
         if depth == 0 or maximum == 0 or self.identity.id in path:
             return local
@@ -1104,18 +1415,23 @@ class Federation:
                 break
             for task in done:
                 idx = tasks.pop(task)
+                peer_version = self.peers[idx].version if idx < len(self.peers) else version
                 try:
                     hubs = task.result()
                 except Exception:
                     continue
                 if not hubs:
                     continue
-                self.ingest_find(idx, hubs, avoid)
+                self.ingest_find(idx, hubs, avoid, peer_version)
                 tag = self.peer_tag(self.peers[idx]) if idx < len(self.peers) else ""
                 for h in hubs:
                     if not h.origin:
                         h.origin = tag
+                    if version >= 3 and h.ad is None:
+                        continue
                     h.hops += 1
+                    if h.ad is not None:
+                        h.ad = replace(h.ad, hops=h.hops)
                     if h.hops > maximum or (h.origin, h.id) in seen:
                         continue
                     seen.add((h.origin, h.id))
@@ -1162,9 +1478,8 @@ class Federation:
         peer = await self.ensure_peer(idx)
         if peer is None:
             raise ValueError("peer not resolved")
-        reader, writer = await self._open(peer, REQUEST_TIMEOUT)
+        reader, writer, version = await self.open_control(peer, REQUEST_TIMEOUT)
         try:
-            await self.handshake(reader, writer, peer, REQUEST_TIMEOUT)
             me = self.identity.id.encode()
             ext = True
             await P.write_frame(writer, P.frame(P.T_FED_PRESENCE_EXT,
@@ -1172,13 +1487,12 @@ class Federation:
             typ, payload = await asyncio.wait_for(P.read_frame(reader, P.FED_MAX_FRAME), REQUEST_TIMEOUT)
             if ext and typ == P.T_ERROR and len(payload) >= 4:
                 err = struct.unpack("<I", payload[:4])[0]
-                if err not in (P.ERR_BAD_REQ, P.ERR_VERSION):
+                if err not in (P.ERR_BAD_REQ, P.ERR_VERSION) or version >= 3:
                     raise RemoteCode(err)
-                # Older peer: the error closes the connection, so reconnect for the plain stream.
+                # v2 peer that predates PRESENCE_EXT: reconnect for the plain stream.
                 ext = False
                 writer.close()
-                reader, writer = await self._open(peer, REQUEST_TIMEOUT)
-                await self.handshake(reader, writer, peer, REQUEST_TIMEOUT)
+                reader, writer, version = await self.open_control(peer, REQUEST_TIMEOUT)
                 await P.write_frame(writer, P.frame(P.T_FED_PRESENCE))
                 typ, payload = await asyncio.wait_for(P.read_frame(reader, P.FED_MAX_FRAME), REQUEST_TIMEOUT)
             if typ == P.T_ERROR and len(payload) >= 4:
@@ -1374,9 +1688,8 @@ class Federation:
         if peer < 0:
             return
         try:
-            reader, writer = await self._open(self.peers[peer], REQUEST_TIMEOUT)
+            reader, writer, _version = await self.open_control(self.peers[peer], REQUEST_TIMEOUT)
             try:
-                await self.handshake(reader, writer, self.peers[peer], REQUEST_TIMEOUT)
                 payload = struct.pack("<IQ", *key)
                 typ = T_FED_PUNCH_ASK
                 if ext:
@@ -1396,9 +1709,8 @@ class Federation:
         if peer < 0 or addr is None:
             return
         try:
-            reader, writer = await self._open(self.peers[peer], REQUEST_TIMEOUT)
+            reader, writer, _version = await self.open_control(self.peers[peer], REQUEST_TIMEOUT)
             try:
-                await self.handshake(reader, writer, self.peers[peer], REQUEST_TIMEOUT)
                 payload = (struct.pack("<IQ", *key) + socket.inet_aton(addr[0])
                            + struct.pack(">H", addr[1]) + P.u64(dkey))
                 typ = T_FED_PUNCH_ADDR
@@ -1541,9 +1853,8 @@ class Federation:
         if to_peer < 0:
             return
         try:
-            reader, writer = await self._open(self.peers[to_peer], REQUEST_TIMEOUT)
+            reader, writer, _version = await self.open_control(self.peers[to_peer], REQUEST_TIMEOUT)
             try:
-                await self.handshake(reader, writer, self.peers[to_peer], REQUEST_TIMEOUT)
                 payload = struct.pack("<IQ", *to_key) + bytes([hops, back])
                 await P.write_frame(writer, P.frame(T_FED_PUNCH_ASK_EXT, payload))
                 typ, reply = await asyncio.wait_for(P.read_frame(reader, P.FED_MAX_FRAME), REQUEST_TIMEOUT)
@@ -1561,9 +1872,8 @@ class Federation:
         if to_peer < 0:
             return
         try:
-            reader, writer = await self._open(self.peers[to_peer], REQUEST_TIMEOUT)
+            reader, writer, _version = await self.open_control(self.peers[to_peer], REQUEST_TIMEOUT)
             try:
-                await self.handshake(reader, writer, self.peers[to_peer], REQUEST_TIMEOUT)
                 payload = (struct.pack("<IQ", *to_key) + socket.inet_aton(addr[0])
                            + struct.pack(">H", addr[1]) + P.u64(dkey) + bytes([hops, back]))
                 await P.write_frame(writer, P.frame(T_FED_PUNCH_ADDR_EXT, payload))
@@ -1592,24 +1902,24 @@ class Federation:
         except Exception:
             return ""
 
-    def auto_add_inbound(self, p: Peer):
+    def auto_add_inbound(self, p: Peer, public: bytes = b"", version: int = 2):
         if not self.srv.cfg.federation_auto or not p.addr:
             return
         if len(self.peers) >= self.srv.cfg.federation_auto_max or self.identity.id == p.key or self.has_peer(p.key, p.addr):
             return
-        if p.key and not p.key.startswith("ed25519:"):
-            p.key = ""
-        if not p.key and not self.srv.cfg.federation_token:
+        if not p.key.startswith(P.FED_ID_PREFIX):
             return
         if not p.name:
             p.name = p.addr
-        if p.key:
-            if p.key not in self.srv.cfg.federation_allow:
-                self.srv.cfg.federation_allow.append(p.key)
-        else:
-            p.token = self.srv.cfg.federation_token
+        if p.key not in self.srv.cfg.federation_allow:
+            self.srv.cfg.federation_allow.append(p.key)
         self.srv.cfg.federate.append(p)
-        self.add_peer(p)
+        state = self.add_peer(p)
+        if state is not None:
+            state.public = public
+            state.control = p.control
+            state.version = version
+            state.degraded = version < 3
         self.srv.note(f"federation: auto-added inbound peer {p.name} at {p.addr}")
         try:
             save_state(self.srv.cfg)
@@ -1626,6 +1936,21 @@ class Federation:
             addr = p.addr or p.cfg.addr
             if addr:
                 out.append(Peer(addr, name=p.name, key=p.cfg.key))
+        return out
+
+    def peer_ads(self, except_tag: str = "") -> list[ads.PeerAd]:
+        now = int(time.time())
+        out = []
+        for p in self.peers:
+            if not p.cfg.key or len(p.public) != 32:
+                continue
+            if except_tag and (p.cfg.key == except_tag or p.name == except_tag):
+                continue
+            addr = p.addr or p.cfg.addr
+            if not addr or addr.startswith(("http://", "https://")):
+                continue
+            control = p.control or self.control_endpoint(p)
+            out.append(ads.PeerAd(p.cfg.key, p.public, addr, control, p.name, now))
         return out
 
     @staticmethod
@@ -1659,20 +1984,37 @@ class Federation:
             out.append(Peer(fields[1], name=fields[2], key=fields[0]))
         return out
 
-    async def request_peer_list(self, idx: int) -> list[Peer]:
+    async def request_peer_list(self, idx: int):
+        """Returns ``(version, items)``; v3 items are signed PeerAd objects."""
         peer = await self.ensure_peer(idx)
         if peer is None:
             raise ValueError("peer not resolved")
-        reader, writer = await self._open(peer, REQUEST_TIMEOUT)
+        reader, writer, version = await self.open_control(peer, REQUEST_TIMEOUT)
         try:
-            await self.handshake(reader, writer, peer, REQUEST_TIMEOUT)
+            if version >= 3:
+                await P.write_frame(writer, P.frame(P.T_FED_PEERS3))
+                typ, payload = await asyncio.wait_for(P.read_frame(reader, P.FED_MAX_FRAME), REQUEST_TIMEOUT)
+                if typ == P.T_ERROR and len(payload) >= 4:
+                    raise RemoteCode(struct.unpack("<I", payload[:4])[0])
+                if typ != P.T_FED_PEERS3_SIG:
+                    raise ValueError("not a signed peer list answer")
+                signed = ads.parse_peers3_sig(payload)
+                if signed is None:
+                    raise ValueError("malformed signed peer list")
+                if peer.cfg.key and signed.id != peer.cfg.key:
+                    raise ValueError("peer list signed by another server")
+                if not signed.verify():
+                    raise ValueError("peer list signature is invalid")
+                return 3, signed.peers()
             await P.write_frame(writer, P.frame(T_FED_PEERS))
             typ, payload = await asyncio.wait_for(P.read_frame(reader, P.FED_MAX_FRAME), REQUEST_TIMEOUT)
             if typ == P.T_ERROR and len(payload) >= 4:
                 raise RemoteCode(struct.unpack("<I", payload[:4])[0])
+            if typ == T_FED_PEERS3 or typ == P.T_FED_PEERS3_SIG:
+                raise ValueError("unsigned peer list expected for v2")
             if typ != T_FED_PEERS:
                 raise ValueError("not a peer list answer")
-            return self.parse_peer_list(payload)
+            return 2, self.parse_peer_list(payload)
         finally:
             writer.close()
 
@@ -1683,41 +2025,49 @@ class Federation:
         answers = await asyncio.gather(*tasks, return_exceptions=True)
         self_id = self.identity.id
         self_addr = f"{self.srv.addr[0]}:{self.srv.addr[1]}"
+        now = int(time.time())
         added = False
         for result in answers:
             if isinstance(result, Exception):
                 continue
-            for p in result:
-                if not p.addr or p.key == self_id or p.addr == self_addr:
+            version, items = result
+            for p in items:
+                if version >= 3:
+                    if p.id == self_id or not p.fingerprint_ok():
+                        continue
+                    if not ads.in_window(p.issued_at, now):
+                        continue
+                    self.introduced[p.id] = p
+                    self.origin_keys[p.id] = p.public
+                    key, addr, control, public, name = p.id, p.addr, p.control, p.public, p.name
+                else:
+                    key, addr, control, public, name = p.key, p.addr, "", b"\0" * 32, p.name
+                if not addr or not key or key == self_id or addr == self_addr:
                     continue
-                if p.key:
-                    self.candidates[p.key] = Candidate(p.key, p.name or p.key, p.addr,
-                                                       b"\0" * 32, time.monotonic(),
-                                                       self.has_peer(p.key, p.addr))
+                self.candidates[key] = Candidate(key, name or key, addr, public, time.monotonic(),
+                                                 self.has_peer(key, addr))
                 if not self.srv.cfg.federation_auto:
                     continue
                 if len(self.peers) >= self.srv.cfg.federation_auto_max:
                     break
-                if self.has_peer(p.key, p.addr):
+                if self.has_peer(key, addr):
                     continue
-                if p.key:
-                    if p.key.startswith("ed25519:"):
-                        if p.key not in self.srv.cfg.federation_allow:
-                            self.srv.cfg.federation_allow.append(p.key)
-                    else:
-                        p.key = ""
-                if not p.key:
-                    if not self.srv.cfg.federation_token:
-                        continue
-                    p.token = self.srv.cfg.federation_token
-                if not p.name:
-                    p.name = p.addr
-                self.srv.cfg.federate.append(p)
-                self.add_peer(p)
-                candidate = self.candidates.get(p.key)
+                if not key.startswith(P.FED_ID_PREFIX):
+                    continue
+                peer = Peer(addr, name=name or addr, key=key, control=control)
+                if key not in self.srv.cfg.federation_allow:
+                    self.srv.cfg.federation_allow.append(key)
+                self.srv.cfg.federate.append(peer)
+                state = self.add_peer(peer)
+                if state is not None:
+                    state.public = public
+                    state.control = control
+                    state.version = version
+                    state.degraded = version < 3
+                candidate = self.candidates.get(key)
                 if candidate is not None:
                     candidate.configured = True
-                self.srv.note(f"federation: auto-added peer {p.name} at {p.addr}")
+                self.srv.note(f"federation: auto-added peer {peer.name} at {addr}")
                 added = True
         if added:
             try:
@@ -1825,17 +2175,34 @@ class Federation:
         endpoint = self.srv.cfg.advertise or (
             ("127.0.0.1" + self.srv.cfg.addr) if self.srv.cfg.addr.startswith(":") else self.srv.cfg.addr
         )
+        capabilities = ["list", "find", "join", "identity"]
+        if self.srv.control_port:
+            capabilities += ["tls-control", "signed-ads", "peers3"]
         return json.dumps({
             "server_id": self.identity.id,
             "endpoint": endpoint,
-            "versions": [2, 1],
+            "control_endpoint": self.well_known_control(),
+            "versions": [3, 2],
+            "min_version": self.srv.cfg.federation_min_version,
             "keys": [{"key_id": self.identity.id, "public_key": hex_bytes(self.identity.public)}],
-            "capabilities": ["list", "find", "join", "identity"],
+            "capabilities": capabilities,
         }, separators=(",", ":"))
+
+    def federation_views(self):
+        return {
+            "min_version": self.srv.cfg.federation_min_version,
+            "control_endpoint": self.well_known_control(),
+            "tls": bool(self.srv.control_port),
+            "introduced": len(self.introduced),
+        }
 
     def peer_views(self):
         return [{
             "name": p.name, "addr": p.cfg.addr,
+            "control": p.control or self.control_endpoint(p),
+            "version": p.version,
+            "degraded": p.degraded or (p.version == 2),
+            "signed": p.version >= 3,
             "online": bool(p.last_ok and not p.last_error),
             "rtt_ms": p.rtt_ms, "hubs": p.hubs, "error": p.last_error or None,
         } for p in self.peers]
@@ -1906,7 +2273,7 @@ class _Outbound:
                 pass
 
 
-def fetch_well_known(url: str) -> tuple[str, str, bytes]:
+def fetch_well_known(url: str) -> tuple[str, str, str, bytes]:
     if not url.startswith("http://"):
         raise ValueError("only http:// well-known URLs are supported (put TLS in front)")
     request = urllib.request.Request(url.rstrip("/") + "/.well-known/mhgu-federation")
@@ -1916,7 +2283,8 @@ def fetch_well_known(url: str) -> tuple[str, str, bytes]:
     public = unhex(key_hex)
     if public is None or len(public) != 32:
         raise ValueError("public_key is not 32 bytes of hex")
-    return doc["server_id"], doc["endpoint"], public
+    control = doc.get("control_endpoint") or ""
+    return doc["server_id"], doc["endpoint"], control, public
 
 
 def load_state(cfg, fed: Federation):
@@ -1938,9 +2306,14 @@ def load_state(cfg, fed: Federation):
                 cfg.federation_allow.append(fields[1])
         elif fields[0] == "peer" and len(fields) >= 3:
             addr = fields[2]
-            name = " ".join(fields[3:])
+            rest = fields[3:]
+            control = ""
+            if rest and rest[-1].startswith("control="):
+                control = rest[-1][len("control="):]
+                rest = rest[:-1]
+            name = " ".join(rest)
             if not any(p.key == fields[1] or p.addr == addr for p in cfg.federate):
-                cfg.federate.append(Peer(addr, name=name, key=fields[1]))
+                cfg.federate.append(Peer(addr, name=name, key=fields[1], control=control))
 
 
 def save_state(cfg) -> str:
@@ -1956,23 +2329,16 @@ def save_state(cfg) -> str:
     for p in cfg.federate:
         if p.key.startswith("ed25519:") and p.key not in peers:
             peers.add(p.key)
-            lines.append(f"peer {p.key} {p.addr} {p.name}")
+            line = f"peer {p.key} {p.addr} {p.name}"
+            if p.control:
+                line += f" control={p.control}"
+            lines.append(line)
     tmp = cfg.federation_state + ".new"
     with open(tmp, "w", encoding="utf-8") as f:
         f.write("\n".join(lines) + "\n")
     os.chmod(tmp, 0o600)
     os.replace(tmp, cfg.federation_state)
     return ""
-
-
-def parse_hello_endpoint(payload: bytes, at: int) -> str:
-    if at >= len(payload):
-        return ""
-    length = payload[at]
-    at += 1
-    if at + length > len(payload):
-        return ""
-    return payload[at : at + length].decode("utf-8", "replace")
 
 
 def normalize_endpoint(endpoint: str, from_ip: str) -> str:
