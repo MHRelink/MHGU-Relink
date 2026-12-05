@@ -61,6 +61,8 @@ pub(super) struct PeerState {
     pub addr: Option<SocketAddr>,
     /// Our identity, for the Ed25519 handshake.
     pub identity: Arc<Identity>,
+    /// This server's own advertised hub address (sent in HELLO).
+    pub local_endpoint: String,
     pub last_ok: Option<Instant>,
     pub last_error: Option<String>,
     pub rtt_ms: u64,
@@ -71,7 +73,7 @@ pub(super) struct PeerState {
 }
 
 impl PeerState {
-    fn new(cfg: Peer, default_token: &str, identity: Arc<Identity>) -> PeerState {
+    fn new(cfg: Peer, default_token: &str, identity: Arc<Identity>, local_endpoint: String) -> PeerState {
         let mut cfg = cfg;
         if cfg.token.is_empty() {
             cfg.token = default_token.to_string();
@@ -88,6 +90,7 @@ impl PeerState {
             name,
             addr,
             identity,
+            local_endpoint,
             last_ok: None,
             last_error: None,
             rtt_ms: 0,
@@ -222,6 +225,7 @@ pub(super) struct PresenceSub {
 /// All federation state, inside `Shared`.
 pub(super) struct FedState {
     pub identity: Arc<Identity>,
+    pub local_endpoint: String,
     pub peers: Vec<PeerState>,
     /// alias -> remote hub
     pub remote: HashMap<u64, RemoteHub>,
@@ -242,13 +246,14 @@ pub(super) struct FedState {
 }
 
 impl FedState {
-    pub(super) fn new(peers: &[Peer], default_token: &str, identity: Arc<Identity>) -> FedState {
+    pub(super) fn new(peers: &[Peer], default_token: &str, identity: Arc<Identity>, local_endpoint: String) -> FedState {
         FedState {
             identity: Arc::clone(&identity),
+            local_endpoint: local_endpoint.clone(),
             peers: peers
                 .iter()
                 .cloned()
-                .map(|p| PeerState::new(p, default_token, Arc::clone(&identity)))
+                .map(|p| PeerState::new(p, default_token, Arc::clone(&identity), local_endpoint.clone()))
                 .collect(),
             remote: HashMap::new(),
             by_key: HashMap::new(),
@@ -453,7 +458,7 @@ impl FedState {
             return;
         }
         self.peers
-            .push(PeerState::new(peer, token, Arc::clone(&self.identity)));
+            .push(PeerState::new(peer, token, Arc::clone(&self.identity), self.local_endpoint.clone()));
     }
 
     pub(super) fn mark_configured(&mut self, id: &str) {
@@ -555,6 +560,12 @@ fn handshake_v1(s: &mut TcpStream, peer: &PeerState, name: &str, timeout: Durati
     hello.push(n as u8);
     hello.extend_from_slice(&name.as_bytes()[..n]);
     hello.extend_from_slice(&client);
+    if !peer.local_endpoint.is_empty() {
+        let ep = peer.local_endpoint.as_bytes();
+        let ep = &ep[..ep.len().min(255)];
+        hello.push(ep.len() as u8);
+        hello.extend_from_slice(ep);
+    }
     write_frame(s, proto::T_FED_HELLO, &[&hello])?;
     let (mut t, mut p) = read_frame(s)?;
     if t == proto::T_ERROR && p.len() >= 4 {
@@ -605,6 +616,12 @@ fn handshake(s: &mut TcpStream, peer: &PeerState, name: &str, timeout: Duration)
     hello.push(n as u8);
     hello.extend_from_slice(&name.as_bytes()[..n]);
     hello.extend_from_slice(&client);
+    if !peer.local_endpoint.is_empty() {
+        let ep = peer.local_endpoint.as_bytes();
+        let ep = &ep[..ep.len().min(255)];
+        hello.push(ep.len() as u8);
+        hello.extend_from_slice(ep);
+    }
     write_frame(s, proto::T_FED_HELLO2, &[&hello])?;
     let (t, p) = read_frame(s)?;
     if t == proto::T_ERROR && p.len() >= 4 {
@@ -1714,6 +1731,17 @@ pub(super) fn serve_peer(
         }
     }
     let peer_tag = if peer_name.is_empty() { ip.to_string() } else { peer_name };
+    let inbound_ep = parse_hello_endpoint(p, 7 + nl + proto::FED_NONCE);
+    if let Some(ep) = inbound_ep {
+        let shared = Arc::clone(shared);
+        let p = Peer {
+            addr: normalize_endpoint(&ep, ip),
+            token: shared.lock().unwrap().cfg.federation_token.clone(),
+            name: peer_tag.clone(),
+            key: String::new(),
+        };
+        thread::spawn(move || auto_add_inbound(&shared, p));
+    }
     serve_requests(c, shared, ip, &peer_tag)
 }
 
@@ -1753,6 +1781,7 @@ pub(super) fn serve_peer2(
     let peer_name = String::from_utf8_lossy(&p[at..at + nl]).into_owned();
     at += nl;
     let peer_nonce = &p[at..at + proto::FED_NONCE];
+    let peer_endpoint = parse_hello_endpoint(p, at + proto::FED_NONCE);
     if peer_id != identity_id(&peer_pk) {
         let _ = super::send_error(&mut c, proto::ERR_FED_AUTH);
         return Ok(());
@@ -1804,6 +1833,16 @@ pub(super) fn serve_peer2(
         return Ok(());
     }
     write_frame(&mut c, proto::T_FED_OK, &[])?;
+    if let Some(ep) = peer_endpoint {
+        let shared = Arc::clone(shared);
+        let p = Peer {
+            addr: normalize_endpoint(&ep, ip),
+            token: String::new(),
+            name: peer_name.clone(),
+            key: peer_id.clone(),
+        };
+        thread::spawn(move || auto_add_inbound(&shared, p));
+    }
     if !peer_name.is_empty() {
         let mut s = shared.lock().unwrap();
         if s.live.verbose {
@@ -2851,6 +2890,65 @@ fn send_direct_answer(
 }
 
 
+
+fn parse_hello_endpoint(p: &[u8], at: usize) -> Option<String> {
+    if at >= p.len() {
+        return None;
+    }
+    let n = p[at] as usize;
+    if at + 1 + n > p.len() {
+        return None;
+    }
+    Some(String::from_utf8_lossy(&p[at + 1..at + 1 + n]).into_owned())
+}
+
+fn normalize_endpoint(endpoint: &str, from: IpAddr) -> String {
+    let Some((host, port)) = endpoint.rsplit_once(':') else { return endpoint.to_string() };
+    if port.parse::<u16>().is_err() {
+        return endpoint.to_string();
+    }
+    let host = host.trim_matches(['[', ']']);
+    if host.is_empty() || host == "0.0.0.0" || host == "::" || host == "127.0.0.1" {
+        return format!("{}:{}", from, port);
+    }
+    endpoint.to_string()
+}
+
+fn auto_add_inbound(shared: &Arc<Mutex<super::Shared>>, mut p: Peer) {
+    if p.addr.is_empty() {
+        return;
+    }
+    let mut s = shared.lock().unwrap();
+    if !s.cfg.federation_auto || s.fed.peers.len() >= s.cfg.federation_auto_max
+        || s.identity.id == p.key || has_peer(&s, &p.key, &p.addr)
+    {
+        return;
+    }
+    if !p.key.is_empty() && !p.key.starts_with(proto::FED_ID_PREFIX) {
+        p.key.clear();
+    }
+    if p.key.is_empty() {
+        if s.cfg.federation_token.is_empty() {
+            return;
+        }
+        p.token = s.cfg.federation_token.clone();
+    } else if !s.cfg.federation_allow.iter().any(|a| a == &p.key) {
+        s.cfg.federation_allow.push(p.key.clone());
+    }
+    if p.name.is_empty() {
+        p.name = p.addr.clone();
+    }
+    s.cfg.federate.push(p.clone());
+    let token = s.cfg.federation_token.clone();
+    s.fed.add_peer(p.clone(), &token);
+    s.note(format!("federation: auto-added inbound peer {} at {}", p.name, p.addr));
+    let cfg = s.cfg.clone();
+    drop(s);
+    if let Err(e) = save_state(&cfg) {
+        eprintln!("[fed] saving auto peer: {e}");
+    }
+}
+
 // ---- peer introductions (gossip) -----------------------------------------
 
 fn peer_list(shared: &Arc<Mutex<super::Shared>>, except: &str) -> Vec<crate::config::Peer> {
@@ -3059,7 +3157,7 @@ mod tests {
     #[test]
     fn expired_remote_presence_becomes_a_tombstone() {
         let me = Identity::load("").unwrap();
-        let mut fed = FedState::new(&[], "", Arc::new(me));
+        let mut fed = FedState::new(&[], "", Arc::new(me), String::new());
         let id = [7u8; proto::FRIEND_LEN];
         fed.remote_presence.insert(
             id,
@@ -3089,7 +3187,7 @@ mod tests {
         let me = Identity::load("").unwrap();
         let (me_id, me_public) = (me.id.clone(), me.public);
         let other = Identity::load("").unwrap();
-        let mut fed = FedState::new(&[], "", Arc::new(me));
+        let mut fed = FedState::new(&[], "", Arc::new(me), String::new());
         fed.candidate(other.id.clone(), "hub-b".into(), "127.0.0.1:39510".into(), other.public);
         assert_eq!(fed.candidate_views().len(), 1);
         assert!(fed.peers.is_empty());

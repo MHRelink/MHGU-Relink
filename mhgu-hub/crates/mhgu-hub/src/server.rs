@@ -459,6 +459,9 @@ impl Server {
         let listener = TcpListener::bind(&bind)?;
         let local = listener.local_addr()?;
         let udp = Arc::new(UdpSocket::bind(SocketAddr::new(local.ip(), local.port()))?);
+        if cfg.advertise.is_empty() {
+            cfg.advertise = local.to_string();
+        }
         let key_room = if cfg.key.trim_matches(' ').is_empty() {
             None
         } else {
@@ -466,7 +469,7 @@ impl Server {
         };
         let live = Live::from_config(&cfg);
         let identity = Arc::new(crate::identity::Identity::load(&cfg.identity_file)?);
-        let fed = federation::FedState::new(&cfg.federate, &cfg.federation_token, Arc::clone(&identity));
+        let fed = federation::FedState::new(&cfg.federate, &cfg.federation_token, Arc::clone(&identity), cfg.advertise.clone());
         let shared = Arc::new(Mutex::new(Shared {
             key_room,
             live,

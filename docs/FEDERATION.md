@@ -100,6 +100,7 @@ FED_ID_PREFIX   "ed25519:"
 A -> B  HELLO2 payload:
         FED_MAGIC[4] | u16 2 | u8 id_len | id | pk_A[32]
         | u8 name_len | name | client_nonce[16]
+        | [, u8 len | endpoint]        // optional: the sender's hub address
 
 B -> A  CHALLENGE2 payload:
         u8 id_len | id_B | pk_B[32] | server_nonce[16] | sig_B[64]
@@ -125,6 +126,7 @@ transcript = FED_AUTH2_SALT
 
 ```text
 A -> B  HELLO:   FED_MAGIC | u16 1 | u8 name_len | name | client_nonce[16]
+                 [, u8 len | endpoint]
 B -> A  CHALLENGE: server_nonce[16]
 A -> B  AUTH:    HMAC-SHA256(token, FED_AUTH_SALT | client_nonce | server_nonce)[32]
 B -> A  OK
@@ -293,6 +295,11 @@ PEERS:         (空) -> u32 count | count × (
   `-federation-state`；上限 `-federation-auto-max`（默认 64）。
 - 只需给每台服务器配置**一个种子服务器**；种子把新成员介绍出去，新成员再继续介绍自己的
   peer，最终形成网状联邦。双方都开启 auto 时才能互相加入。
+- HELLO/HELLO2 末尾可带 `u8 len | endpoint`（本服对外 hub 地址）。开启 auto 的种子服务器
+  在认证成功后即用这个地址把入站成员加入 peer 列表，因此种子本身可以**零预配置**：
+  v2 种子用 `-federation-allow '*' -federation-auto`，成员只写
+  `-federate 'http://seed:39511'`（或 `seed:39510,ed25519:<id>,seed`）。v1 种子用同一个
+  `-federation-token` 即可。
 - 自动加入的成员同样参与直连打洞（互相成为直连 peer 后，A-C 不必再走 B）。
 
 安全：介绍本身没有独立签名，信任来自“已认证的已配置 peer”。自动模式只应对可信的联邦网络

@@ -353,6 +353,10 @@ func (s *Server) handshake(c *net.TCPConn, p *peerState, timeout time.Duration) 
 	hello = append(hello, byte(len(name)))
 	hello = append(hello, name...)
 	hello = append(hello, client...)
+	if ep := s.advertisedEndpoint(); ep != "" {
+		hello = append(hello, byte(len(ep)))
+		hello = append(hello, ep...)
+	}
 	if err := writeFrame(c, frame(tFedHello2, hello)); err != nil {
 		return err
 	}
@@ -411,6 +415,10 @@ func (s *Server) handshakeV1(c *net.TCPConn, p *peerState, timeout time.Duration
 	hello = append(hello, byte(len(name)))
 	hello = append(hello, name...)
 	hello = append(hello, client...)
+	if ep := s.advertisedEndpoint(); ep != "" {
+		hello = append(hello, byte(len(ep)))
+		hello = append(hello, ep...)
+	}
 	if err := writeFrame(c, frame(tFedHello, hello)); err != nil {
 		return err
 	}
@@ -506,6 +514,9 @@ func (s *Server) servePeer1(c *net.TCPConn, ip string, p []byte) {
 	if tag == "" {
 		tag = ip
 	}
+	if ep := parseHelloEndpoint(p, 7+nl+fedNonce); ep != "" {
+		s.autoAddInbound(Peer{Addr: normalizeEndpoint(ep, ip), Token: s.cfg.FederationToken, Name: tag})
+	}
 	s.vlog("federation: %s authenticated from %s", tag, ip)
 	s.serveRequests(c, ip, tag)
 }
@@ -580,6 +591,9 @@ func (s *Server) servePeer2(c *net.TCPConn, ip string, p []byte) {
 	}
 	if err := writeFrame(c, frame(tFedOK)); err != nil {
 		return
+	}
+	if ep := parseHelloEndpoint(p, at+fedNonce); ep != "" {
+		s.autoAddInbound(Peer{Addr: normalizeEndpoint(ep, ip), Name: peerName, Key: peerID})
 	}
 	if peerName != "" {
 		s.vlog("federation: %s (%s) authenticated from %s", peerName, peerID, ip)
@@ -3319,5 +3333,88 @@ func (s *Server) peerGossip() {
 	for {
 		s.gossipOnce()
 		time.Sleep(30 * time.Second)
+	}
+}
+
+// advertisedEndpoint: the hub address this server tells peers in HELLO.
+func (s *Server) advertisedEndpoint() string {
+	if s.cfg.Advertise != "" {
+		return s.cfg.Advertise
+	}
+	if s.ln != nil {
+		return s.Addr().String()
+	}
+	return ""
+}
+
+// parseHelloEndpoint reads the optional u8 len + endpoint after a HELLO's nonce.
+func parseHelloEndpoint(p []byte, at int) string {
+	if at >= len(p) {
+		return ""
+	}
+	n := int(p[at])
+	at++
+	if at+n > len(p) {
+		return ""
+	}
+	return string(p[at : at+n])
+}
+
+func normalizeEndpoint(endpoint, fromIP string) string {
+	host, port, err := net.SplitHostPort(endpoint)
+	if err != nil {
+		return endpoint
+	}
+	if host == "" || host == "0.0.0.0" || host == "::" || host == "127.0.0.1" {
+		// A local/wildcard advertisement from a remote server: use the address we saw it on.
+		host = fromIP
+	}
+	return net.JoinHostPort(host, port)
+}
+
+// autoAddInbound adds a server that authenticated with us and advertised its endpoint. This is
+// what lets a single seed build a mesh: the seed allows identities and learns members on connect.
+func (s *Server) autoAddInbound(p Peer) {
+	if !s.cfg.FederationAuto || p.Addr == "" {
+		return
+	}
+	s.mu.Lock()
+	if len(s.fed.peers) >= s.cfg.FederationAutoMax || s.identity.ID == p.Key ||
+		s.hasPeerLocked(p.Key, p.Addr) {
+		s.mu.Unlock()
+		return
+	}
+	if p.Key != "" && !strings.HasPrefix(p.Key, fedIDPrefix) {
+		p.Key = ""
+	}
+	if p.Key == "" && s.cfg.FederationToken == "" {
+		s.mu.Unlock()
+		return
+	}
+	if p.Name == "" {
+		p.Name = p.Addr
+	}
+	if p.Key != "" {
+		found := false
+		for _, a := range s.cfg.FederationAllow {
+			if a == p.Key {
+				found = true
+			}
+		}
+		if !found {
+			s.cfg.FederationAllow = append(s.cfg.FederationAllow, p.Key)
+		}
+	} else {
+		p.Token = s.cfg.FederationToken
+	}
+	s.cfg.Federate = append(s.cfg.Federate, p)
+	s.fed.peers = append(s.fed.peers, &peerState{cfg: p, name: p.Name, addr: p.Addr})
+	s.note("federation: auto-added inbound peer " + p.Name + " at " + p.Addr)
+	cfg := s.cfg
+	s.mu.Unlock()
+	if cfg.FederationState != "" {
+		if err := saveFederationState(cfg); err != nil {
+			log.Printf("federation: saving auto peer: %v", err)
+		}
 	}
 }

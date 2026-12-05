@@ -236,6 +236,10 @@ class Federation:
             + name
             + client
         )
+        ep = self.advertised_endpoint()
+        if ep:
+            eb = ep.encode()[:255]
+            hello += bytes([len(eb)]) + eb
         await P.write_frame(writer, P.frame(P.T_FED_HELLO2, hello))
         typ, payload = await asyncio.wait_for(P.read_frame(reader, P.FED_MAX_FRAME), timeout)
         if typ == P.T_ERROR and len(payload) >= 4:
@@ -265,6 +269,10 @@ class Federation:
         client = os.urandom(P.FED_NONCE)
         name = self.srv.cfg.federation_name.encode()[:64]
         hello = P.FED_MAGIC + struct.pack("<H", P.FED_VERSION) + bytes([len(name)]) + name + client
+        ep = self.advertised_endpoint()
+        if ep:
+            eb = ep.encode()[:255]
+            hello += bytes([len(eb)]) + eb
         await P.write_frame(writer, P.frame(P.T_FED_HELLO, hello))
         typ, payload = await asyncio.wait_for(P.read_frame(reader, P.FED_MAX_FRAME), timeout)
         if typ == P.T_ERROR and len(payload) >= 4:
@@ -324,6 +332,10 @@ class Federation:
             return
         await P.write_frame(conn.writer, P.frame(P.T_FED_OK))
         name = payload[7 : 7 + nl].decode("utf-8", "replace")
+        ep = parse_hello_endpoint(payload, 7 + nl + P.FED_NONCE)
+        if ep:
+            self.auto_add_inbound(Peer(normalize_endpoint(ep, conn.ip), token=self.srv.cfg.federation_token,
+                                       name=name or conn.ip))
         await self.serve_requests(conn, name or conn.ip)
 
     async def _serve_peer2(self, conn, payload: bytes):
@@ -377,6 +389,9 @@ class Federation:
             await P.send_error(conn.writer, P.ERR_FED_AUTH)
             return
         await P.write_frame(conn.writer, P.frame(P.T_FED_OK))
+        ep = parse_hello_endpoint(payload, at + P.FED_NONCE)
+        if ep:
+            self.auto_add_inbound(Peer(normalize_endpoint(ep, conn.ip), name=peer_name, key=peer_id))
         if peer_name:
             self.srv.vlog("federation: %s (%s) authenticated from %s", peer_name, peer_id, conn.ip)
         await self.serve_requests(conn, peer_id)
@@ -1569,6 +1584,38 @@ class Federation:
                   + struct.pack(">H", remote_addr[1]) + b"\0\0" + P.u64(dkey))
         self.srv.udp_transport.sendto(answer, local_addr)
 
+    def advertised_endpoint(self) -> str:
+        if self.srv.cfg.advertise:
+            return self.srv.cfg.advertise
+        try:
+            return f"{self.srv.addr[0]}:{self.srv.addr[1]}"
+        except Exception:
+            return ""
+
+    def auto_add_inbound(self, p: Peer):
+        if not self.srv.cfg.federation_auto or not p.addr:
+            return
+        if len(self.peers) >= self.srv.cfg.federation_auto_max or self.identity.id == p.key or self.has_peer(p.key, p.addr):
+            return
+        if p.key and not p.key.startswith("ed25519:"):
+            p.key = ""
+        if not p.key and not self.srv.cfg.federation_token:
+            return
+        if not p.name:
+            p.name = p.addr
+        if p.key:
+            if p.key not in self.srv.cfg.federation_allow:
+                self.srv.cfg.federation_allow.append(p.key)
+        else:
+            p.token = self.srv.cfg.federation_token
+        self.srv.cfg.federate.append(p)
+        self.add_peer(p)
+        self.srv.note(f"federation: auto-added inbound peer {p.name} at {p.addr}")
+        try:
+            save_state(self.srv.cfg)
+        except OSError as exc:
+            log.warning("federation: saving auto peer: %s", exc)
+
     # ---- peer introductions (gossip) ------------------------------------
 
     def peer_list(self, except_tag: str = "") -> list[Peer]:
@@ -1916,6 +1963,26 @@ def save_state(cfg) -> str:
     os.chmod(tmp, 0o600)
     os.replace(tmp, cfg.federation_state)
     return ""
+
+
+def parse_hello_endpoint(payload: bytes, at: int) -> str:
+    if at >= len(payload):
+        return ""
+    length = payload[at]
+    at += 1
+    if at + length > len(payload):
+        return ""
+    return payload[at : at + length].decode("utf-8", "replace")
+
+
+def normalize_endpoint(endpoint: str, from_ip: str) -> str:
+    host, sep, port = endpoint.rpartition(":")
+    if not sep or not port.isdigit():
+        return endpoint
+    host = host.strip("[]")
+    if host in ("", "0.0.0.0", "::", "127.0.0.1"):
+        host = from_ip
+    return f"{host}:{port}"
 
 
 def _addr_text(addr) -> str:
