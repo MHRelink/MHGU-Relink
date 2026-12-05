@@ -100,6 +100,8 @@ struct Pair {
     /// The player side is another hub server (federated join): relayed data to it keeps the `MHGR`
     /// prefix so it can route by pair, instead of being stripped as for a game.
     fed_player: bool,
+    /// For a federated pair: the direct peer that owns the player side.
+    fed_peer: Option<usize>,
 }
 
 pub struct Shared {
@@ -126,6 +128,8 @@ pub struct Shared {
     fed: federation::FedState,
     /// Federated player legs: our pair to the player, the peer's pair to the host.
     bridges: HashMap<u32, Arc<federation::Bridge>>,
+    /// Federated direct-UDP (hole punching) state, by the player-side pair and secret.
+    pub(super) punches: HashMap<(u32, u64), federation::PunchState>,
     /// (peer's pair, secret) -> our bridge, for datagrams coming back from a peer.
     bridge_by_remote: HashMap<(u32, u64), u32>,
     /// The server's UDP socket, for federated relay registration.
@@ -480,6 +484,7 @@ impl Server {
             fed,
             bridges: HashMap::new(),
             bridge_by_remote: HashMap::new(),
+            punches: HashMap::new(),
             udp: Arc::clone(&udp),
             identity,
             presence_subs: Vec::new(),
@@ -499,6 +504,12 @@ impl Server {
     }
 
     /// This server's `ed25519:<fingerprint>` identity.
+    /// Adds a federation peer at runtime (an admin-approved candidate or a test).
+    pub fn add_peer(&self, peer: crate::config::Peer) {
+        let token = self.shared.lock().unwrap().cfg.federation_token.clone();
+        self.shared.lock().unwrap().fed.add_peer(peer, &token);
+    }
+
     pub fn identity_id(&self) -> String {
         self.shared.lock().unwrap().identity.id.clone()
     }
@@ -759,7 +770,7 @@ fn handle(conn: TcpStream, shared: Arc<Mutex<Shared>>) {
                 (s.hubs.contains_key(&id), s.fed.get(id))
             };
             if local {
-                join(c, &shared, hdr.link_proto, room, id, code, false);
+                join(c, &shared, hdr.link_proto, room, id, code, false, None);
             } else if let Some(hub) = remote {
                 let hops = hub.hops;
                 federated_join(c, &shared, hub, room, hdr.link_proto, code, hops, false);
@@ -1141,6 +1152,13 @@ pub(super) fn federated_join(
     let (local_pair, local_secret) = {
         let mut s = shared.lock().unwrap();
         let mut pair = 0u32;
+        // Direct UDP needs both games to know the same pair id. For a direct peer, reuse the
+        // peer's pair id when it is free here; a collision keeps the legs distinct and relay-only.
+        if hub.hops == 0 && remote_pair != 0
+            && !s.pairs.contains_key(&remote_pair) && !s.bridges.contains_key(&remote_pair)
+        {
+            pair = remote_pair;
+        }
         while pair == 0 || s.pairs.contains_key(&pair) || s.bridges.contains_key(&pair) {
             pair = rand64() as u32;
         }
@@ -1182,6 +1200,7 @@ pub(super) fn federated_join(
     let mut s = shared.lock().unwrap();
     s.bridges.remove(&local_pair);
     s.bridge_by_remote.remove(&(remote_pair, remote_secret));
+    s.punches.remove(&(remote_pair, remote_secret));
 }
 
 fn list(c: &mut TcpStream, shared: &Arc<Mutex<Shared>>, link_proto: u16, room: [u8; 16]) {
@@ -1751,6 +1770,7 @@ fn join(
     id: u64,
     code: Option<&[u8]>,
     fed_player: bool,
+    fed_peer: Option<usize>,
  ) {
     let (cfg, live) = {
         let g = shared.lock().unwrap();
@@ -1866,6 +1886,7 @@ fn join(
                 up: DirStat::new(),
                 started: Instant::now(),
                 fed_player,
+                fed_peer,
             }),
         );
     }
@@ -1901,7 +1922,11 @@ fn join(
         }
     }
     let pair = shared.lock().unwrap().pairs.get(&pair_id).cloned();
+    let fed_key = pair.as_ref().map(|p| (p.secret[1],));
     splice(host_conn, c, live.bandwidth, pair);
+    if let Some((secret,)) = fed_key {
+        shared.lock().unwrap().punches.remove(&(pair_id, secret));
+    }
 }
 
 fn attach(mut c: TcpStream, shared: &Arc<Mutex<Shared>>, ticket: u64) {
@@ -2034,7 +2059,16 @@ fn serve_udp(udp: Arc<UdpSocket>, shared: Arc<Mutex<Shared>>) {
                 let query = n == proto::PEER_MSG_SIZE
                     && buf[proto::UDP_HEADER..proto::UDP_HEADER + 4] == proto::PEER_QUERY;
                 if query {
-                    continue; // (no hole punching for federated legs: both ends stay on the relay)
+                    // The player's game asks for the host's address: tell the peer only that we asked.
+                    federation::start_local_punch(
+                        &shared,
+                        (b.remote, b.remote_secret),
+                        b.local,
+                        b.local_secret,
+                        from,
+                        Some(b.peer),
+                    );
+                    continue;
                 }
                 if n > proto::UDP_HEADER && b.up.take(n as f64) {
                     let mut out = Vec::with_capacity(n);
@@ -2063,15 +2097,31 @@ fn serve_udp(udp: Arc<UdpSocket>, shared: Arc<Mutex<Shared>>) {
         // asks for the other end's public address; it is never relayed.
         let query = n == proto::PEER_MSG_SIZE
             && buf[proto::UDP_HEADER..proto::UDP_HEADER + 4] == proto::PEER_QUERY;
-        let (to, both) = {
+        let (to, both, host_addr) = {
             let mut addr = pair.addr.lock().unwrap();
             addr[side] = Some(from); // NAT may change it: the latest wins
             let mut direct = pair.direct.lock().unwrap();
             if query {
                 direct[side] = true; // this end may now see the other's address
             }
-            (addr[1 - side], direct[0] && direct[1])
+            (addr[1 - side], direct[0] && direct[1], addr[0])
         };
+        if query && pair.fed_player {
+            // The host asked its own server: the pair's player side is another hub server.
+            if side == 0 {
+                if let Some(host) = host_addr {
+                    federation::start_local_punch(
+                        &shared,
+                        (id, pair.secret[1]),
+                        id,
+                        pair.secret[0],
+                        host,
+                        pair.fed_peer,
+                    );
+                }
+            }
+            continue;
+        }
         if query {
             // The answer goes to the asker only once both ends asked; a game that never asks (Direct =
             // Off, an older version, an older server) stays on the relay. Never bigger than the query.

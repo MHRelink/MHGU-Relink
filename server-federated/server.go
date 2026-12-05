@@ -230,6 +230,7 @@ type pair struct {
 	dkey      uint64  // the pair's direct key (both ends get it with the address)
 	lim       *bucket
 	hubID     uint64
+	peer      int
 	fedPlayer bool // the player side is another hub server: relayed data keeps the MHGR prefix
 }
 
@@ -284,6 +285,7 @@ type Server struct {
 	logMu          sync.Mutex
 	logLines       []string
 	banned         map[string]bool
+	punches        map[bridgeKey]*punchState
 }
 
 func NewServer(cfg Config) *Server {
@@ -291,7 +293,8 @@ func NewServer(cfg Config) *Server {
 		pairs: map[uint32]*pair{}, ips: map[string]*ipState{}, online: map[[friendLen]byte]*presence{},
 		listedBy: map[[friendLen]byte]map[[friendLen]byte]time.Time{},
 		bridges:  map[uint32]*bridge{}, bridgeByRemote: map[bridgeKey]uint32{},
-		presenceSubs: map[uint64]*presenceSub{}, banned: map[string]bool{}, startedAt: time.Now()}
+		presenceSubs: map[uint64]*presenceSub{}, banned: map[string]bool{}, startedAt: time.Now(),
+		punches: map[bridgeKey]*punchState{}}
 	s.minProto.Store(uint32(cfg.MinProto))
 	s.maxProto.Store(uint32(cfg.MaxProto))
 	s.pool.Store(uint32(cfg.LinkPoolLow) | uint32(cfg.LinkPoolHigh)<<16)
@@ -740,7 +743,7 @@ func (s *Server) handle(c *net.TCPConn) {
 			sendError(c, errBusy)
 			return
 		}
-		s.join(c, proto, room, binary.LittleEndian.Uint64(body), code, false)
+		s.join(c, proto, room, binary.LittleEndian.Uint64(body), code, false, -1)
 	case tFind:
 		if !v4 || len(body) < codeLen {
 			sendError(c, errBadReq)
@@ -1011,7 +1014,7 @@ func (s *Server) host(c *net.TCPConn, ip string, proto uint16, room [16]byte, in
 
 // A player's JOIN: the hub must be in its room and play its link protocol (Settings.group) - or, with the hub's session
 // code (protocol 4), in any room.
-func (s *Server) join(c *net.TCPConn, proto uint16, room [16]byte, id uint64, code []byte, fedPlayer bool) {
+func (s *Server) join(c *net.TCPConn, proto uint16, room [16]byte, id uint64, code []byte, fedPlayer bool, peer int) {
 	s.mu.Lock()
 	h := s.hubs[id]
 	if h == nil {
@@ -1077,7 +1080,7 @@ func (s *Server) join(c *net.TCPConn, proto uint16, room [16]byte, id uint64, co
 		}
 		hc = <-pj.host
 	}
-	p := &pair{secret: [2]uint64{rand64(), rand64()}, dkey: rand64(), lim: newBucket(s.cfg.Bandwidth, s.cfg.Bandwidth), hubID: id, fedPlayer: fedPlayer}
+	p := &pair{secret: [2]uint64{rand64(), rand64()}, dkey: rand64(), lim: newBucket(s.cfg.Bandwidth, s.cfg.Bandwidth), hubID: id, peer: peer, fedPlayer: fedPlayer}
 	s.mu.Lock()
 	for p.id == 0 || s.pairs[p.id] != nil {
 		p.id = uint32(rand64())
@@ -1390,7 +1393,9 @@ func (s *Server) serveUDP() {
 				b.playerMu.Unlock()
 				query := n == udpQuerySize && string(buf[udpHeader:udpHeader+4]) == peerQuery
 				if query {
-					continue // (no hole punching for federated legs: both ends stay on the relay)
+					// The player's game asks for the host's address: tell the peer only that we asked.
+					s.startLocalPunch(bridgeKey{b.remote, b.remoteSecret}, b.local, b.localSecret, from)
+					continue
 				}
 				if n > udpHeader && b.up.take(float64(n)) {
 					out := append(relayPrefix(b.remote, b.remoteSecret), buf[udpHeader:n]...)
@@ -1420,11 +1425,19 @@ func (s *Server) serveUDP() {
 		p.mu.Lock()
 		p.addr[side] = from // (NAT may change it: the latest wins)
 		to := p.addr[1-side]
+		hostAddr := p.addr[0]
 		if query {
 			p.direct[side] = true
 		}
 		both := p.direct[0] && p.direct[1]
 		p.mu.Unlock()
+		if query && p.fedPlayer {
+			// The host asked its own server: the pair's player side is another hub server.
+			if side == 0 && hostAddr != nil {
+				s.startLocalPunch(bridgeKey{p.id, p.secret[1]}, p.id, p.secret[0], hostAddr)
+			}
+			continue
+		}
 		if query {
 			// direct UDP (hole punching): the other end's address, once both ends asked for each other's; never bigger
 			// than the query

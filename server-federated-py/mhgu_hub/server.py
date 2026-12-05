@@ -98,6 +98,7 @@ class Pair:
     lim: Bucket
     hub_id: int
     player: str
+    peer: int = -1
     addrs: list = field(default_factory=lambda: [None, None])
     direct: list = field(default_factory=lambda: [False, False])
     fed_player: bool = False
@@ -329,7 +330,7 @@ class Server:
                 if not self.allow_request(ip):
                     await P.send_error(writer, P.ERR_BUSY)
                     return
-                await self.join(conn, header.link_proto, room, struct.unpack("<Q", body[:8])[0], code, False)
+                await self.join(conn, header.link_proto, room, struct.unpack("<Q", body[:8])[0], code, False, -1)
             elif typ == P.T_FIND:
                 if not v4 or len(body) < P.CODE_LEN:
                     await P.send_error(writer, P.ERR_BAD_REQ)
@@ -496,7 +497,8 @@ class Server:
 
     # ---- JOIN / ATTACH --------------------------------------------------
 
-    async def join(self, conn: ClientConn, link_proto: int, room: bytes, hub_id: int, code: bytes | None, fed_player: bool):
+    async def join(self, conn: ClientConn, link_proto: int, room: bytes, hub_id: int, code: bytes | None,
+                   fed_player: bool, peer_idx: int = -1):
         hub = self.hubs.get(hub_id)
         if hub is None:
             remote = self.fed.get(hub_id)
@@ -540,7 +542,8 @@ class Server:
             while pair_id == 0 or pair_id in self.pairs:
                 pair_id = rand32()
             pair = Pair(pair_id, [rand64(), rand64()], rand64() or 1,
-                        Bucket(self.cfg.bandwidth, self.cfg.bandwidth), hub_id, conn.ip, fed_player=fed_player)
+                        Bucket(self.cfg.bandwidth, self.cfg.bandwidth), hub_id, conn.ip, peer_idx,
+                        fed_player=fed_player)
             self.pairs[pair_id] = pair
             try:
                 ok = await P.write_frame(host_conn.writer, P.frame(P.T_SPLICED, P.u32(pair_id), P.u64(pair.secrets[0])))
@@ -550,6 +553,7 @@ class Server:
                 await self.splice(host_conn, conn)
             finally:
                 self.pairs.pop(pair_id, None)
+                self.fed.punches.pop((pair.id, pair.secrets[1]), None)
                 self.vlog("hub %016x: player left (pair %08x)", hub_id, pair_id)
         finally:
             hub.joins = max(0, hub.joins - 1)
@@ -775,6 +779,9 @@ class Server:
             else:
                 bridge.player = addr
                 if len(data) == P.UDP_QUERY_SIZE and data[P.UDP_HEADER : P.UDP_HEADER + 4] == P.PEER_QUERY:
+                    # The player's game asks for the host's address: tell the peer only that we asked.
+                    self.fed.start_local_punch((bridge.remote, bridge.remote_secret), bridge.local,
+                                               bridge.local_secret, addr)
                     return
                 if len(data) > P.UDP_HEADER and bridge.up.take(len(data)):
                     out = self._prefix(bridge.remote, bridge.remote_secret) + data[P.UDP_HEADER :]
@@ -790,6 +797,11 @@ class Server:
         pair.addrs[side] = addr
         if query:
             pair.direct[side] = True
+        if query and pair.fed_player:
+            # The host asked its own server: the pair's player side is another hub server.
+            if side == 0 and pair.addrs[0] is not None:
+                self.fed.start_local_punch((pair.id, pair.secrets[1]), pair.id, pair.secrets[0], pair.addrs[0])
+            return
         to = pair.addrs[1 - side]
         both = pair.direct[0] and pair.direct[1]
         if query:

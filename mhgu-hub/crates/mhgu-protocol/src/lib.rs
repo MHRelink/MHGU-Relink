@@ -148,6 +148,10 @@ pub const T_FED_FIND_EXT: u8 = 48;  // code[8], u8 depth, u8 path_len, path_len 
 pub const T_FED_PRESENCE_EXT: u8 = 49;        // u8 depth, u8 requester_len, requester id
 /// Like PRESENCE_UPDATE, each entry also ends with origin (u8 len + id), u8 hops, u8 flags (bit 0: gone).
 pub const T_FED_PRESENCE_UPDATE_EXT: u8 = 50;
+/// Direct-UDP consent between two federated servers ("my game asked; no address yet").
+pub const T_FED_PUNCH_ASK: u8 = 51;  // u32 pair, u64 player-side secret
+/// The sender's local game UDP endpoint and the shared direct key (sent only after both asked).
+pub const T_FED_PUNCH_ADDR: u8 = 52; // u32 pair, u64 secret, IPv4[4], u16 port (BE), u64 direct key
 /// What the two signatures in the identity handshake cover (then both public keys, both nonces and both ids).
 pub const FED_AUTH2_SALT: &[u8] = b"MHGU federation auth v2";
 /// The advertised server-id prefix.

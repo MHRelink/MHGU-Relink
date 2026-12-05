@@ -80,8 +80,8 @@ from it.
 cargo test --release
 ```
 
-47 tests cover the wire protocol (interop), v4 room codes, relay and the federation handshake; they only use
-loopback sockets.
+48 tests cover the wire protocol (interop), v4 room codes, relay, the federation handshake and federated
+direct UDP; they only use loopback sockets.
 
 ## Notes
 

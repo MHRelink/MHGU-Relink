@@ -51,6 +51,47 @@ async def udp_roundtrip(server_a, server_b, player_pair, host_pair):
         hu.close()
 
 
+async def direct_roundtrip(server_a, server_b, player_pair, host_pair):
+    loop = asyncio.get_running_loop()
+    pu = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    hu = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    pu.bind(("127.0.0.1", 0))
+    hu.bind(("127.0.0.1", 0))
+    pu.setblocking(False)
+    hu.setblocking(False)
+    try:
+        prefix = lambda pair, secret: P.UDP_MAGIC + P.u32(pair) + P.u64(secret)
+        query = lambda pair, secret: prefix(pair, secret) + P.PEER_QUERY + b"\0" * 12
+
+        async def answer(sock, port):
+            pu.sendto if False else None
+            while True:
+                data, _ = await asyncio.wait_for(loop.sock_recvfrom(sock, 64), 3)
+                if len(data) == P.UDP_QUERY_SIZE and data[:4] == P.PEER_ANSWER:
+                    pair = struct.unpack("<I", data[4:8])[0]
+                    secret = struct.unpack("<Q", data[8:16])[0]
+                    addr = (socket.inet_ntoa(data[16:20]), struct.unpack(">H", data[20:22])[0])
+                    dkey = struct.unpack("<Q", data[24:32])[0]
+                    return pair, secret, addr, dkey
+
+        pu.sendto(query(*player_pair), ("127.0.0.1", server_a.addr[1]))
+        hu.sendto(query(*host_pair), ("127.0.0.1", server_b.addr[1]))
+        pa = await answer(pu, server_a.addr[1])
+        ha = await answer(hu, server_b.addr[1])
+        assert pa[0] == player_pair[0] and pa[1] == player_pair[1]
+        assert ha[0] == host_pair[0] and ha[1] == host_pair[1]
+        assert pa[3] and pa[3] == ha[3]
+        pu.sendto(prefix(player_pair[0], pa[3]) + b"direct up", pa[2])
+        data, _ = await asyncio.wait_for(loop.sock_recvfrom(hu, 64), 3)
+        assert data[P.UDP_HEADER :] == b"direct up", data
+        hu.sendto(prefix(host_pair[0], ha[3]) + b"direct down", ha[2])
+        data, _ = await asyncio.wait_for(loop.sock_recvfrom(pu, 64), 3)
+        assert data[P.UDP_HEADER :] == b"direct down", data
+    finally:
+        pu.close()
+        hu.close()
+
+
 class FederationTests(unittest.IsolatedAsyncioTestCase):
     async def test_v1_list_join_tcp_udp(self):
         b = await start(lambda c: (setattr(c, "federation_token", "tok"), setattr(c, "federation_name", "B")))
@@ -60,6 +101,8 @@ class FederationTests(unittest.IsolatedAsyncioTestCase):
             setattr(c, "federate", [Peer(b.addr[0] + ":" + str(b.addr[1]), token="tok", name="B")]),
         ))
         try:
+            # Direct UDP needs mutual configuration.
+            b.fed.add_peer(Peer(f"{a.addr[0]}:{a.addr[1]}", token="tok", name="A"))
             host, hub_id = await host_hub(b, session=7)
             try:
                 hubs = await list_hubs(a)
@@ -75,6 +118,8 @@ class FederationTests(unittest.IsolatedAsyncioTestCase):
                     await attach.writer.drain()
                     self.assertEqual(await player.reader.readexactly(9), b"from host")
                     await udp_roundtrip(a, b, player_pair, host_pair)
+                    assert player_pair[0] == host_pair[0], "federated direct needs one pair id"
+                    await direct_roundtrip(a, b, player_pair, host_pair)
                 finally:
                     await player.close()
                     await attach.close()

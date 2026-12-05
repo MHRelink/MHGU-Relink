@@ -1940,7 +1940,7 @@ fn serve_requests(mut c: TcpStream, shared: &Arc<Mutex<super::Shared>>, ip: IpAd
                 (s.identity.id.clone(), s.cfg.federation_transitive)
             };
             if origin == self_id {
-                super::join(c, shared, lp, room, hub_id, code, true);
+                super::join(c, shared, lp, room, hub_id, code, true, peer_index(shared, peer_tag));
                 return Ok(());
             }
             if hops == 0 || hops > max_hops {
@@ -2049,13 +2049,37 @@ fn serve_requests(mut c: TcpStream, shared: &Arc<Mutex<super::Shared>>, ip: IpAd
                 (s.hubs.contains_key(&hub), s.fed.get(hub))
             };
             if local {
-                super::join(c, shared, lp, room, hub, code, true);
+                super::join(c, shared, lp, room, hub, code, true, peer_index(shared, peer_tag));
             } else if let Some(h) = remote {
                 let hops = h.hops;
                 super::federated_join(c, shared, h, room, lp, code, hops, true);
             } else {
                 let _ = super::send_error(&mut c, proto::ERR_NOT_FOUND);
             }
+            Ok(())
+        }
+        proto::T_FED_PUNCH_ASK => {
+            if p.len() < 12 {
+                let _ = super::send_error(&mut c, proto::ERR_BAD_REQ);
+                return Ok(());
+            }
+            let key = (u32::from_le_bytes(p[..4].try_into().unwrap()),
+                       u64::from_le_bytes(p[4..12].try_into().unwrap()));
+            serve_punch_ask(&mut c, shared, peer_tag, key);
+            Ok(())
+        }
+        proto::T_FED_PUNCH_ADDR => {
+            if p.len() < 26 {
+                let _ = super::send_error(&mut c, proto::ERR_BAD_REQ);
+                return Ok(());
+            }
+            let key = (u32::from_le_bytes(p[..4].try_into().unwrap()),
+                       u64::from_le_bytes(p[4..12].try_into().unwrap()));
+            let mut ip = [0u8; 4];
+            ip.copy_from_slice(&p[12..16]);
+            let addr = SocketAddr::from((ip, u16::from_be_bytes([p[16], p[17]])));
+            let dkey = u64::from_le_bytes(p[18..26].try_into().unwrap());
+            serve_punch_addr(&mut c, shared, peer_tag, key, addr, dkey);
             Ok(())
         }
         _ => {
@@ -2439,6 +2463,315 @@ fn presence_session(
     }
     let _ = writer_thread.join();
     result
+}
+
+// ---- federated direct UDP (hole punching) ---------------------------------
+
+#[derive(Clone)]
+pub(crate) struct PunchState {
+    pub peer: Option<usize>,
+    pub local_pair: u32,
+    pub local_secret: u64,
+    pub local_addr: Option<SocketAddr>,
+    pub remote_addr: Option<SocketAddr>,
+    pub local_asked: bool,
+    pub remote_asked: bool,
+    pub sent_addr: Option<SocketAddr>,
+}
+
+pub(super) fn peer_index(shared: &Arc<Mutex<super::Shared>>, tag: &str) -> Option<usize> {
+    let s = shared.lock().unwrap();
+    s.fed.peers.iter().position(|p| p.cfg.key == tag || p.name == tag || (p.cfg.key.is_empty() && p.cfg.name == tag))
+}
+
+fn punch_dkey(key: (u32, u64)) -> u64 {
+    let mut raw = Vec::with_capacity(12);
+    raw.extend_from_slice(&key.0.to_le_bytes());
+    raw.extend_from_slice(&key.1.to_le_bytes());
+    let digest = proto::sha256::digest(&[b"MHGU federation direct:", &raw]);
+    let value = u64::from_le_bytes(digest[..8].try_into().unwrap());
+    if value == 0 { 1 } else { value }
+}
+
+fn punch_target(
+    shared: &Arc<Mutex<super::Shared>>,
+    key: (u32, u64),
+) -> Option<(u32, u64, Option<usize>, Option<SocketAddr>)> {
+    let s = shared.lock().unwrap();
+    if let Some(local) = s.bridge_by_remote.get(&key).copied() {
+        if let Some(b) = s.bridges.get(&local) {
+            if b.local == key.0 && b.peer_udp.port() > 0 {
+                let player = *b.player.lock().unwrap();
+                return Some((b.local, b.local_secret, Some(b.peer), player));
+            }
+        }
+    }
+    if let Some(p) = s.pairs.get(&key.0) {
+        if p.fed_player && p.secret[1] == key.1 {
+            let host = p.addr.lock().unwrap()[0];
+            return Some((key.0, p.secret[0], p.fed_peer, host));
+        }
+    }
+    None
+}
+
+pub(super) fn start_local_punch(
+    shared: &Arc<Mutex<super::Shared>>,
+    key: (u32, u64),
+    local_pair: u32,
+    local_secret: u64,
+    local_addr: SocketAddr,
+    peer: Option<usize>,
+) {
+    if local_pair != key.0 || local_addr.is_ipv6() {
+        return; // direct needs the same pair id on both legs; otherwise the relay carries the game
+    }
+    let (peer, remote, dkey, need_addr, need_ask) = {
+        let mut s = shared.lock().unwrap();
+        let st = s.punches.entry(key).or_insert_with(|| PunchState {
+            peer: None,
+            local_pair: 0,
+            local_secret: 0,
+            local_addr: None,
+            remote_addr: None,
+            local_asked: false,
+            remote_asked: false,
+            sent_addr: None,
+        });
+        st.local_asked = true;
+        st.local_pair = local_pair;
+        st.local_secret = local_secret;
+        st.local_addr = Some(local_addr);
+        if st.peer.is_none() {
+            st.peer = peer;
+        }
+        let dkey = punch_dkey(key);
+        (
+            st.peer,
+            st.remote_addr,
+            dkey,
+            st.remote_asked && st.sent_addr != Some(local_addr),
+            !st.remote_asked,
+        )
+    };
+    if need_addr {
+        let shared = Arc::clone(shared);
+        thread::spawn(move || send_punch_addr(&shared, peer, key, local_addr, dkey));
+    }
+    if let Some(remote) = remote {
+        send_direct_answer(shared, local_pair, local_secret, local_addr, remote, dkey);
+    }
+    if need_ask {
+        let shared = Arc::clone(shared);
+        thread::spawn(move || send_punch_ask(&shared, peer, key));
+    }
+}
+
+fn peer_clone(shared: &Arc<Mutex<super::Shared>>, peer: Option<usize>) -> Option<PeerState> {
+    let idx = peer?;
+    shared.lock().unwrap().fed.peers.get(idx).cloned()
+}
+
+fn send_punch_ask(shared: &Arc<Mutex<super::Shared>>, peer: Option<usize>, key: (u32, u64)) {
+    let Some(p) = peer_clone(shared, peer) else { return };
+    let Ok(mut c) = connect(&p, REQUEST_TIMEOUT) else { return };
+    let name = shared.lock().unwrap().cfg.federation_name.clone();
+    if handshake(&mut c, &p, &name, REQUEST_TIMEOUT).is_err() {
+        return;
+    }
+    let mut payload = Vec::with_capacity(12);
+    payload.extend_from_slice(&key.0.to_le_bytes());
+    payload.extend_from_slice(&key.1.to_le_bytes());
+    if write_frame(&mut c, proto::T_FED_PUNCH_ASK, &[&payload]).is_err() {
+        return;
+    }
+    let Ok((t, answer)) = read_frame(&mut c) else { return };
+    if t == proto::T_FED_PUNCH_ADDR {
+        punch_addr_received(shared, peer, key, &answer);
+    }
+}
+
+fn send_punch_addr(
+    shared: &Arc<Mutex<super::Shared>>,
+    peer: Option<usize>,
+    key: (u32, u64),
+    addr: SocketAddr,
+    dkey: u64,
+) {
+    let Some(p) = peer_clone(shared, peer) else { return };
+    let Ok(mut c) = connect(&p, REQUEST_TIMEOUT) else { return };
+    let name = shared.lock().unwrap().cfg.federation_name.clone();
+    if handshake(&mut c, &p, &name, REQUEST_TIMEOUT).is_err() {
+        return;
+    }
+    let ip = match addr.ip() { IpAddr::V4(v4) => v4.octets(), IpAddr::V6(_) => return };
+    let mut payload = Vec::with_capacity(26);
+    payload.extend_from_slice(&key.0.to_le_bytes());
+    payload.extend_from_slice(&key.1.to_le_bytes());
+    payload.extend_from_slice(&ip);
+    payload.extend_from_slice(&addr.port().to_be_bytes());
+    payload.extend_from_slice(&dkey.to_le_bytes());
+    if write_frame(&mut c, proto::T_FED_PUNCH_ADDR, &[&payload]).is_err() {
+        return;
+    }
+    let Ok((t, p)) = read_frame(&mut c) else { return };
+    if t == proto::T_ERROR && p.len() >= 4 {
+        return;
+    }
+    if let Some(st) = shared.lock().unwrap().punches.get_mut(&key) {
+        st.sent_addr = Some(addr);
+    }
+}
+
+fn serve_punch_ask(
+    c: &mut TcpStream,
+    shared: &Arc<Mutex<super::Shared>>,
+    peer_tag: &str,
+    key: (u32, u64),
+) {
+    let Some((local_pair, local_secret, target_peer, _)) = punch_target(shared, key) else {
+        let _ = super::send_error(c, proto::ERR_NOT_FOUND);
+        return;
+    };
+    let tag_peer = peer_index(shared, peer_tag);
+    let (local_addr, dkey) = {
+        let mut s = shared.lock().unwrap();
+        let st = s.punches.entry(key).or_insert_with(|| PunchState {
+            peer: None,
+            local_pair: 0,
+            local_secret: 0,
+            local_addr: None,
+            remote_addr: None,
+            local_asked: false,
+            remote_asked: false,
+            sent_addr: None,
+        });
+        st.remote_asked = true;
+        st.peer = st.peer.or(target_peer).or(tag_peer);
+        st.local_pair = local_pair;
+        st.local_secret = local_secret;
+        (st.local_addr, punch_dkey(key))
+    };
+    let Some(addr) = local_addr else {
+        let _ = write_frame(c, proto::T_FED_OK, &[]);
+        return;
+    };
+    if let Some(st) = shared.lock().unwrap().punches.get_mut(&key) {
+        st.sent_addr = Some(addr);
+    }
+    let ip = match addr.ip() { IpAddr::V4(v4) => v4.octets(), IpAddr::V6(_) => {
+        let _ = write_frame(c, proto::T_FED_OK, &[]);
+        return;
+    }};
+    let mut payload = Vec::with_capacity(26);
+    payload.extend_from_slice(&key.0.to_le_bytes());
+    payload.extend_from_slice(&key.1.to_le_bytes());
+    payload.extend_from_slice(&ip);
+    payload.extend_from_slice(&addr.port().to_be_bytes());
+    payload.extend_from_slice(&dkey.to_le_bytes());
+    let _ = write_frame(c, proto::T_FED_PUNCH_ADDR, &[&payload]);
+}
+
+fn serve_punch_addr(
+    c: &mut TcpStream,
+    shared: &Arc<Mutex<super::Shared>>,
+    peer_tag: &str,
+    key: (u32, u64),
+    addr: SocketAddr,
+    dkey: u64,
+) {
+    let Some((local_pair, local_secret, target_peer, local_addr)) = punch_target(shared, key) else {
+        let _ = super::send_error(c, proto::ERR_NOT_FOUND);
+        return;
+    };
+    let tag_peer = peer_index(shared, peer_tag);
+    let (peer, need_addr) = {
+        let mut s = shared.lock().unwrap();
+        let st = s.punches.entry(key).or_insert_with(|| PunchState {
+            peer: None,
+            local_pair: 0,
+            local_secret: 0,
+            local_addr: None,
+            remote_addr: None,
+            local_asked: false,
+            remote_asked: false,
+            sent_addr: None,
+        });
+        st.remote_asked = true;
+        st.remote_addr = Some(addr);
+        st.local_pair = local_pair;
+        st.local_secret = local_secret;
+        st.peer = st.peer.or(target_peer).or(tag_peer);
+        (st.peer, st.local_asked && local_addr.is_some() && st.sent_addr != local_addr)
+    };
+    if let Some(local) = local_addr {
+        send_direct_answer(shared, local_pair, local_secret, local, addr, dkey);
+        if need_addr {
+            let shared = Arc::clone(shared);
+            thread::spawn(move || send_punch_addr(&shared, peer, key, local, dkey));
+        }
+    }
+    let _ = write_frame(c, proto::T_FED_OK, &[]);
+}
+
+fn punch_addr_received(shared: &Arc<Mutex<super::Shared>>, peer: Option<usize>, key: (u32, u64), p: &[u8]) {
+    if p.len() < 26 {
+        return;
+    }
+    let mut ip = [0u8; 4];
+    ip.copy_from_slice(&p[12..16]);
+    let addr = SocketAddr::from((ip, u16::from_be_bytes([p[16], p[17]])));
+    let dkey = u64::from_le_bytes(p[18..26].try_into().unwrap());
+    let Some((local_pair, local_secret, _, local_addr)) = punch_target(shared, key) else { return };
+    let (peer, need_addr) = {
+        let mut s = shared.lock().unwrap();
+        let st = s.punches.entry(key).or_insert_with(|| PunchState {
+            peer: None,
+            local_pair: 0,
+            local_secret: 0,
+            local_addr: None,
+            remote_addr: None,
+            local_asked: false,
+            remote_asked: false,
+            sent_addr: None,
+        });
+        st.remote_asked = true;
+        st.remote_addr = Some(addr);
+        st.local_pair = local_pair;
+        st.local_secret = local_secret;
+        if st.peer.is_none() {
+            st.peer = peer;
+        }
+        (st.peer, st.local_asked && local_addr.is_some() && st.sent_addr != local_addr)
+    };
+    if let Some(local) = local_addr {
+        send_direct_answer(shared, local_pair, local_secret, local, addr, dkey);
+        if need_addr {
+            let shared = Arc::clone(shared);
+            thread::spawn(move || send_punch_addr(&shared, peer, key, local, dkey));
+        }
+    }
+}
+
+fn send_direct_answer(
+    shared: &Arc<Mutex<super::Shared>>,
+    local_pair: u32,
+    local_secret: u64,
+    local_addr: SocketAddr,
+    remote_addr: SocketAddr,
+    dkey: u64,
+) {
+    let IpAddr::V4(remote_ip) = remote_addr.ip() else { return };
+    let udp = Arc::clone(&shared.lock().unwrap().udp);
+    let mut a = Vec::with_capacity(proto::PEER_MSG_SIZE);
+    a.extend_from_slice(&proto::PEER_ANSWER);
+    a.extend_from_slice(&local_pair.to_le_bytes());
+    a.extend_from_slice(&local_secret.to_le_bytes());
+    a.extend_from_slice(&remote_ip.octets());
+    a.extend_from_slice(&remote_addr.port().to_be_bytes());
+    a.extend_from_slice(&[0, 0]);
+    a.extend_from_slice(&dkey.to_le_bytes());
+    let _ = udp.send_to(&a, local_addr);
 }
 
 #[cfg(test)]

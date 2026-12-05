@@ -73,6 +73,8 @@ FED_ID_PREFIX   "ed25519:"
 | 48 | `FIND_EXT` | A→B | 带跳数的代码查找 |
 | 49 | `PRESENCE_EXT` | 双向 | 可转发的在线流 |
 | 50 | `PRESENCE_UPDATE_EXT` | 双向 | 带 origin/hops/tombstone 的增量 |
+| 51 | `PUNCH_ASK` | A→B | 本端游戏已请求直连（不带地址） |
+| 52 | `PUNCH_ADDR` | A→B | 本端游戏的 UDP 地址与共享直连密钥 |
 
 错误码沿用客户端协议：`1 NOT_FOUND`、`2 NO_ANSWER`、`3 BUSY`、`4 VERSION`、`5 BAD_REQ`、
 `6 CODE_TAKEN`、`7 FED_AUTH`。错误帧为 `ERROR`（20）+ `u32 code`。
@@ -213,8 +215,51 @@ FIND_EXT:  code[8] | u8 depth | u8 path_len | path_len × (u8 len | server_id)
 - B→A：B 的 pair 标记为 `fed_player`，因此 B 保留 `MHGR + (pairB, secretB)` 前缀发出。
 - A→玩家：去掉前缀，把游戏 payload 原样发给玩家。
 - 传递加入时每一跳都做同样的前缀改写；中间服务器的 `player_is_peer=true`，向下游保留自己的前缀。
-- 跨服腿**不做打洞**：`MHGQ` 查询直接丢弃，双方始终走中继。
 - 建链后 A 向 B 的 UDP 地址发送一个空的 `MHGR + (pairB, secretB)`，用于注册玩家地址。
+- 双方游戏都请求直连时，跨服腿可以打洞，见 6.1；否则始终走上面的中继。
+
+### 6.1 跨服直连（UDP 打洞）
+
+直连 peer（`hops=0`）之间支持把两个游戏直接连起来。中继 pair 始终保持，作为打洞失败时的回退。
+
+**约束：** 两台服务器必须互相配置（A 的 `-federate` 指向 B，B 也指向 A）。只单向配置时
+联邦列表/加入仍可用，但无法交换打洞信息，游戏留在中继。
+
+**pair id：** 客户端的 `MHGP` 答案要求 `pair == 自己的 relay_pair`，所以两段必须使用同一个
+pair id。A 在代理加入时优先复用 B 的 pair id（`pairA = pairB`）；若本服已有同号 pair/bridge，
+则保留各自的 id，该对局只走中继。
+
+**直连密钥：** 双方独立算出同一个值：
+
+```text
+dkey = LE64(SHA-256("MHGU federation direct:" || u32 pair (LE) || u64 player_secret (LE))[0..8])
+       (0 -> 1)
+```
+
+其中 `(pair, player_secret)` 是玩家侧服务器看到的 pair id 和 player secret：A 用 bridge 的
+`remote/remote_secret`，B 用自己的 pair 和 `secret[1]`。
+
+**控制消息**（在已认证的 MHGF 连接上，一次一个请求）：
+
+```text
+PUNCH_ASK:  u32 pair | u64 player_secret
+PUNCH_ADDR: u32 pair | u64 player_secret | IPv4[4] | u16 port (BE) | u64 dkey
+```
+
+流程（`S` 为本地游戏，`srv` 为本服，`peer` 为对端服务器）：
+
+1. `S` 向 `srv` 发 `MHGQ`（和同服打洞完全一样）：`srv` 记录 `S` 的公网 UDP 地址；
+2. `srv` 向 `peer` 发 `PUNCH_ASK`（**不带地址**，只表示“本端已同意”）；
+3. 对方的游戏也发 `MHGQ` 后，双方都已知“两端都同意”，于是互发 `PUNCH_ADDR`；
+4. 收到 `PUNCH_ADDR` 后，`srv` 给自己的游戏回 `MHGP`：
+   `MHGP | 本地 pair | 本地 secret | 对端游戏 IPv4 | 对端端口(BE) | 0,0 | dkey`；
+5. 两个游戏随后用 `MHGR | pair | dkey | payload` 直接互发，服务器中继仍并行保留；
+6. 地址变化时游戏会再次 `MHGQ`，服务器重发 `PUNCH_ADDR` 并重新回答 `MHGP`。
+
+**隐私：** 在双方都发过 `MHGQ` 之前不会发送任何地址；`PUNCH_ASK` 只暴露“对方开了 Direct”。
+控制消息走已认证的 MHGF 连接，对端必须已在 `-federation-allow` 中。
+
+**传递链路：** A→B→C 时两端 relay pair 不同（`pairA != pairC`），目前保持中继，不做端到端打洞。
 
 ## 7. 好友在线（PRESENCE）
 
@@ -363,6 +408,8 @@ python3 -m mhgu_hub -addr :39510 -web :39511 -identity mhgu-hub.identity \
 | MHGF v2 Ed25519 | — | ✅ | ✅ | ✅ |
 | LIST / FIND / JOIN 代理 | — | ✅ | ✅ | ✅ |
 | UDP 前缀桥 | — | ✅ | ✅ | ✅ |
+| 直连 peer 跨服 UDP 打洞 | — | ✅ | ✅ | ✅ |
+| 传递链路 UDP（中继） | — | ✅ | ✅ | ✅ |
 | PRESENCE 同步 / 转发 | — | ✅ | ✅ | ✅ |
 | 传递广告 / 传递加入 | — | ✅ | ✅ | ✅ |
 | LAN 候选嗅探 | — | ✅ | ✅ | ✅ |

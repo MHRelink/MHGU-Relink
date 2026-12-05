@@ -27,6 +27,8 @@ DISCOVERY_PORT = 39513
 DISCOVERY_MAGIC = b"MHGFDISC"
 DISCOVERY_EVERY = 30.0
 CANDIDATE_TTL = 90.0
+T_FED_PUNCH_ASK = 51
+T_FED_PUNCH_ADDR = 52
 
 
 @dataclass
@@ -100,6 +102,19 @@ class Bridge:
 
 
 @dataclass
+class PunchState:
+    key: tuple[int, int]
+    peer: int = -1
+    local_pair: int = 0
+    local_secret: int = 0
+    local_addr: tuple | None = None
+    remote_addr: tuple | None = None
+    local_asked: bool = False
+    remote_asked: bool = False
+    sent_addr: str = ""
+
+
+@dataclass
 class PresenceSub:
     id: int
     ext: bool
@@ -139,6 +154,7 @@ class Federation:
         self.cache: dict[tuple[int, bytes], float] = {}
         self.candidates: dict[str, Candidate] = {}
         self.remote_presence: dict[bytes, RemotePresence] = {}
+        self.punches: dict[tuple[int, int], PunchState] = {}
         self.presence_gen = 0
         self.joins = 0
         self.bytes = 0
@@ -396,9 +412,9 @@ class Federation:
         elif typ == P.T_FED_LIST_EXT:
             await self._serve_list_ext(conn, payload)
         elif typ == P.T_FED_JOIN:
-            await self._serve_join(conn, payload)
+            await self._serve_join(conn, peer_tag, payload)
         elif typ == P.T_FED_JOIN_EXT:
-            await self._serve_join_ext(conn, payload)
+            await self._serve_join_ext(conn, peer_tag, payload)
         elif typ == P.T_FED_FIND:
             if len(payload) < P.CODE_LEN:
                 await P.send_error(conn.writer, P.ERR_BAD_REQ)
@@ -407,6 +423,20 @@ class Federation:
                 await P.send_error(conn.writer, P.ERR_BUSY)
                 return
             await P.write_frame(conn.writer, P.frame(P.T_FED_HUBS, P.encode_hubs(self.local_code(payload[: P.CODE_LEN]))))
+        elif typ == T_FED_PUNCH_ASK:
+            if len(payload) < 12:
+                await P.send_error(conn.writer, P.ERR_BAD_REQ)
+                return
+            pair, secret = struct.unpack("<IQ", payload[:12])
+            await self._serve_punch_ask(conn, peer_tag, (pair, secret))
+        elif typ == T_FED_PUNCH_ADDR:
+            if len(payload) < 26:
+                await P.send_error(conn.writer, P.ERR_BAD_REQ)
+                return
+            pair, secret = struct.unpack("<IQ", payload[:12])
+            addr = (socket.inet_ntoa(payload[12:16]), struct.unpack(">H", payload[16:18])[0])
+            dkey = struct.unpack("<Q", payload[18:26])[0]
+            await self._serve_punch_addr(conn, peer_tag, (pair, secret), addr, dkey)
         elif typ == P.T_FED_FIND_EXT:
             await self._serve_find_ext(conn, payload)
         else:
@@ -438,7 +468,7 @@ class Federation:
         hubs = await self.list_ext_hubs(room, depth, path)
         await P.write_frame(conn.writer, P.frame(P.T_FED_HUBS_EXT, P.encode_hubs_ext(hubs)))
 
-    async def _serve_join(self, conn, payload: bytes):
+    async def _serve_join(self, conn, peer_tag: str, payload: bytes):
         if len(payload) < 27:
             await P.send_error(conn.writer, P.ERR_BAD_REQ)
             return
@@ -451,7 +481,7 @@ class Federation:
         has = payload[26] != 0
         code = payload[27 : 27 + P.CODE_LEN] if has and len(payload) >= 27 + P.CODE_LEN else None
         if hub_id in self.srv.hubs:
-            await self.srv.join(conn, link_proto, room, hub_id, code, True)
+            await self.srv.join(conn, link_proto, room, hub_id, code, True, self.peer_index(peer_tag))
         else:
             remote = self.get(hub_id)
             if remote:
@@ -459,7 +489,7 @@ class Federation:
             else:
                 await P.send_error(conn.writer, P.ERR_NOT_FOUND)
 
-    async def _serve_join_ext(self, conn, payload: bytes):
+    async def _serve_join_ext(self, conn, peer_tag: str, payload: bytes):
         if len(payload) < 20 + 8 + 1 + P.CODE_LEN:
             await P.send_error(conn.writer, P.ERR_BAD_REQ)
             return
@@ -482,7 +512,7 @@ class Federation:
         at += 1
         code = payload[at : at + P.CODE_LEN] if has else None
         if origin == self.identity.id:
-            await self.srv.join(conn, link_proto, room, hub_id, code, True)
+            await self.srv.join(conn, link_proto, room, hub_id, code, True, self.peer_index(peer_tag))
             return
         if hops == 0 or hops > self.srv.cfg.federation_transitive:
             await P.send_error(conn.writer, P.ERR_NOT_FOUND)
@@ -921,6 +951,10 @@ class Federation:
             await P.send_error(conn.writer, P.ERR_NOT_FOUND)
             return
         local_pair = 0
+        # Direct UDP needs both games to know the same pair id. For a direct peer, reuse the peer's
+        # pair id when it is free here; a collision keeps the legs distinct and relay-only.
+        if hub.hops == 0 and remote_pair and remote_pair not in self.srv.pairs and remote_pair not in self.srv.bridges:
+            local_pair = remote_pair
         while local_pair == 0 or local_pair in self.srv.pairs or local_pair in self.srv.bridges:
             local_pair = _rand32()
         local_secret = _rand64() or 1
@@ -940,6 +974,7 @@ class Federation:
         finally:
             self.srv.bridges.pop(local_pair, None)
             self.srv.bridge_by_remote.pop((remote_pair, remote_secret), None)
+            self.punches.pop((remote_pair, remote_secret), None)
 
     # ---- transitive advertisements -------------------------------------
 
@@ -1228,6 +1263,186 @@ class Federation:
         typ = P.T_FED_PRESENCE_UPDATE_EXT if ext else P.T_FED_PRESENCE_UPDATE
         await P.write_frame(writer, P.frame(typ, P.encode_presence_updates(items, ext)))
 
+    # ---- federated direct UDP (hole punching) ---------------------------
+
+    def peer_index(self, tag: str) -> int:
+        for idx, peer in enumerate(self.peers):
+            if peer.cfg.key == tag or peer.name == tag or (not peer.cfg.key and peer.cfg.name == tag):
+                return idx
+        return -1
+
+    @staticmethod
+    def punch_dkey(key: tuple[int, int]) -> int:
+        raw = struct.pack("<IQ", key[0], key[1])
+        digest = hashlib.sha256(b"MHGU federation direct:" + raw).digest()
+        value = struct.unpack("<Q", digest[:8])[0]
+        return value or 1
+
+    def punch_target(self, key: tuple[int, int]):
+        local = self.srv.bridge_by_remote.get(key)
+        if local is not None:
+            bridge = self.srv.bridges.get(local)
+            if bridge is not None and bridge.local == key[0]:
+                return bridge.local, bridge.local_secret, bridge.peer, bridge.player
+        pair = self.srv.pairs.get(key[0])
+        if pair is not None and pair.fed_player and pair.secrets[1] == key[1]:
+            return pair.id, pair.secrets[0], pair.peer, pair.addrs[0]
+        return None
+
+    def start_local_punch(self, key: tuple[int, int], local_pair: int, local_secret: int, local_addr):
+        if local_addr is None or local_pair != key[0]:
+            return
+        state = self.punches.get(key)
+        if state is None:
+            state = PunchState(key)
+            self.punches[key] = state
+        state.local_asked = True
+        state.local_pair, state.local_secret, state.local_addr = local_pair, local_secret, local_addr
+        if state.peer < 0:
+            local = self.srv.bridge_by_remote.get(key)
+            if local is not None and self.srv.bridges.get(local) is not None:
+                state.peer = self.srv.bridges[local].peer
+            elif self.srv.pairs.get(key[0]) is not None:
+                state.peer = self.srv.pairs[key[0]].peer
+        remote = state.remote_addr
+        dkey = self.punch_dkey(key)
+        need_addr = state.remote_asked and state.sent_addr != _addr_text(local_addr)
+        need_ask = not state.remote_asked
+        loop = asyncio.get_running_loop()
+        if need_addr:
+            loop.create_task(self.send_punch_addr(state.peer, key, local_addr, dkey))
+        if remote is not None:
+            self.send_direct_answer(local_pair, local_secret, local_addr, remote, dkey)
+        if need_ask:
+            loop.create_task(self.send_punch_ask(state.peer, key))
+
+    async def send_punch_ask(self, peer: int, key: tuple[int, int]):
+        if peer < 0:
+            return
+        try:
+            reader, writer = await self._open(self.peers[peer], REQUEST_TIMEOUT)
+            try:
+                await self.handshake(reader, writer, self.peers[peer], REQUEST_TIMEOUT)
+                await P.write_frame(writer, P.frame(T_FED_PUNCH_ASK, struct.pack("<IQ", *key)))
+                typ, payload = await asyncio.wait_for(P.read_frame(reader, P.FED_MAX_FRAME), REQUEST_TIMEOUT)
+            finally:
+                writer.close()
+            if typ == T_FED_PUNCH_ADDR:
+                self.punch_addr_received(peer, key, payload)
+        except (OSError, asyncio.TimeoutError, ValueError, RemoteCode) as exc:
+            log.debug("punch ask %s: %s", key, exc)
+
+    async def send_punch_addr(self, peer: int, key: tuple[int, int], addr, dkey: int):
+        if peer < 0 or addr is None:
+            return
+        text = _addr_text(addr)
+        try:
+            reader, writer = await self._open(self.peers[peer], REQUEST_TIMEOUT)
+            try:
+                await self.handshake(reader, writer, self.peers[peer], REQUEST_TIMEOUT)
+                payload = struct.pack("<IQ", *key) + socket.inet_aton(addr[0]) + struct.pack(">H", addr[1]) + P.u64(dkey)
+                await P.write_frame(writer, P.frame(T_FED_PUNCH_ADDR, payload))
+                await asyncio.wait_for(P.read_frame(reader, P.FED_MAX_FRAME), REQUEST_TIMEOUT)
+            finally:
+                writer.close()
+            state = self.punches.get(key)
+            if state is not None:
+                state.sent_addr = text
+        except (OSError, asyncio.TimeoutError, ValueError, RemoteCode) as exc:
+            log.debug("punch addr %s: %s", key, exc)
+
+    async def _serve_punch_ask(self, conn, peer_tag: str, key: tuple[int, int]):
+        target = self.punch_target(key)
+        if target is None:
+            await P.send_error(conn.writer, P.ERR_NOT_FOUND)
+            return
+        local_pair, local_secret, peer, _ = target
+        state = self.punches.get(key)
+        if state is None:
+            state = PunchState(key)
+            self.punches[key] = state
+        state.remote_asked = True
+        if state.peer < 0:
+            state.peer = peer
+        if state.peer < 0:
+            state.peer = self.peer_index(peer_tag)
+        if not state.local_asked or state.local_addr is None:
+            await P.write_frame(conn.writer, P.frame(P.T_FED_OK))
+            return
+        addr = state.local_addr
+        state.local_pair, state.local_secret = local_pair, local_secret
+        state.sent_addr = _addr_text(addr)
+        payload = (struct.pack("<IQ", *key) + socket.inet_aton(addr[0])
+                   + struct.pack(">H", addr[1]) + P.u64(self.punch_dkey(key)))
+        await P.write_frame(conn.writer, P.frame(T_FED_PUNCH_ADDR, payload))
+
+    async def _serve_punch_addr(self, conn, peer_tag: str, key: tuple[int, int], addr, dkey: int):
+        target = self.punch_target(key)
+        if target is None:
+            await P.send_error(conn.writer, P.ERR_NOT_FOUND)
+            return
+        local_pair, local_secret, peer, local_addr = target
+        state = self.punches.get(key)
+        if state is None:
+            state = PunchState(key)
+            self.punches[key] = state
+        state.remote_asked = True
+        state.remote_addr = addr
+        if state.peer < 0:
+            state.peer = peer
+        if state.peer < 0:
+            state.peer = self.peer_index(peer_tag)
+        if not dkey:
+            dkey = self.punch_dkey(key)
+        state.local_pair, state.local_secret = local_pair, local_secret
+        answer = state.local_asked and local_addr is not None
+        need_addr = (state.local_asked and local_addr is not None
+                     and state.sent_addr != _addr_text(local_addr))
+        if answer:
+            self.send_direct_answer(local_pair, local_secret, local_addr, addr, dkey)
+        if need_addr:
+            asyncio.get_running_loop().create_task(self.send_punch_addr(peer, key, local_addr, dkey))
+        await P.write_frame(conn.writer, P.frame(P.T_FED_OK))
+
+    def punch_addr_received(self, peer: int, key: tuple[int, int], payload: bytes):
+        if len(payload) < 26:
+            return
+        addr = (socket.inet_ntoa(payload[12:16]), struct.unpack(">H", payload[16:18])[0])
+        dkey = struct.unpack("<Q", payload[18:26])[0]
+        target = self.punch_target(key)
+        if target is None:
+            return
+        local_pair, local_secret, _, local_addr = target
+        state = self.punches.get(key)
+        if state is None:
+            state = PunchState(key)
+            self.punches[key] = state
+        state.remote_asked = True
+        state.remote_addr = addr
+        if state.peer < 0:
+            state.peer = peer
+        if not dkey:
+            dkey = self.punch_dkey(key)
+        state.local_pair, state.local_secret = local_pair, local_secret
+        answer = state.local_asked and local_addr is not None
+        need_addr = (state.local_asked and local_addr is not None
+                     and state.sent_addr != _addr_text(local_addr))
+        if answer:
+            self.send_direct_answer(local_pair, local_secret, local_addr, addr, dkey)
+        if need_addr:
+            asyncio.get_running_loop().create_task(self.send_punch_addr(peer, key, local_addr, dkey))
+
+    def send_direct_answer(self, local_pair: int, local_secret: int, local_addr, remote_addr, dkey: int):
+        if local_addr is None or remote_addr is None or self.srv.udp_transport is None:
+            return
+        try:
+            ip4 = socket.inet_aton(remote_addr[0])
+        except OSError:
+            return
+        answer = (P.PEER_ANSWER + struct.pack("<IQ", local_pair, local_secret) + ip4
+                  + struct.pack(">H", remote_addr[1]) + b"\0\0" + P.u64(dkey))
+        self.srv.udp_transport.sendto(answer, local_addr)
+
     # ---- discovery / well-known / approvals -----------------------------
 
     def beacon(self, endpoint: str, name: str) -> bytes:
@@ -1454,3 +1669,7 @@ def save_state(cfg) -> str:
     os.chmod(tmp, 0o600)
     os.replace(tmp, cfg.federation_state)
     return ""
+
+
+def _addr_text(addr) -> str:
+    return f"{addr[0]}:{addr[1]}"

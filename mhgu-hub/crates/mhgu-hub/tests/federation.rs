@@ -1019,3 +1019,88 @@ fn presence_friends_requests_and_removals_cross_peers() {
     let p = poll_presence(&a, &presence_body(&sp, 1, &code_a, &[iq], &[], "P"));
     assert!(removed_ids(&p).contains(&iq), "P is told that Q removed it");
 }
+
+#[test]
+fn federated_direct_udp_hole_punching() {
+    // Both sides must know each other for direct: start A, then B with A as peer, then add B to A.
+    let a = start(|c| {
+        c.federation_token = "tok".into();
+        c.federation_name = "A".into();
+    });
+    let b = start(|c| {
+        c.federation_token = "tok".into();
+        c.federation_name = "B".into();
+        c.federate = vec![Peer {
+            addr: a.addr.to_string(),
+            token: "tok".into(),
+            name: "A".into(),
+            key: String::new(),
+        }];
+    });
+    a._srv.add_peer(Peer {
+        addr: b.addr.to_string(),
+        token: "tok".into(),
+        name: "B".into(),
+        key: String::new(),
+    });
+    let (mut host_conn, _) = host(&b, 0, 77, None);
+    let hubs = list(&a, 0);
+    assert_eq!(hubs.len(), 1);
+    let mut joined = join_through(&a, &b, &mut host_conn, hubs[0].0, 0, None);
+    assert_eq!(joined.local_pair, joined.peer_pair, "direct UDP needs the same pair id on both legs");
+
+    let player_udp = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let host_udp = UdpSocket::bind("127.0.0.1:0").unwrap();
+    player_udp.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    host_udp.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    let prefix = |pair: u32, secret: u64| {
+        let mut d = Vec::new();
+        d.extend_from_slice(&proto::UDP_MAGIC);
+        d.extend_from_slice(&pair.to_le_bytes());
+        d.extend_from_slice(&secret.to_le_bytes());
+        d
+    };
+    let query = |pair: u32, secret: u64| {
+        let mut d = prefix(pair, secret);
+        d.extend_from_slice(&proto::PEER_QUERY);
+        d.extend_from_slice(&[0u8; 12]);
+        d
+    };
+    player_udp.send_to(&query(joined.local_pair, joined.local_secret), a.addr).unwrap();
+    host_udp.send_to(&query(joined.peer_pair, joined.host_secret), b.addr).unwrap();
+
+    let read_answer = |s: &UdpSocket| {
+        let mut buf = [0u8; 64];
+        loop {
+            let (n, _) = s.recv_from(&mut buf).expect("direct answer");
+            if n == proto::PEER_MSG_SIZE && buf[..4] == proto::PEER_ANSWER {
+                let pair = u32::from_le_bytes(buf[4..8].try_into().unwrap());
+                let secret = u64::from_le_bytes(buf[8..16].try_into().unwrap());
+                let addr = SocketAddr::from(([buf[16], buf[17], buf[18], buf[19]],
+                                              u16::from_be_bytes([buf[20], buf[21]])));
+                let dkey = u64::from_le_bytes(buf[24..32].try_into().unwrap());
+                return (pair, secret, addr, dkey);
+            }
+        }
+    };
+    let pa = read_answer(&player_udp);
+    let ha = read_answer(&host_udp);
+    assert_eq!((pa.0, pa.1), (joined.local_pair, joined.local_secret));
+    assert_eq!((ha.0, ha.1), (joined.peer_pair, joined.host_secret));
+    assert_ne!(pa.3, 0);
+    assert_eq!(pa.3, ha.3, "both ends get the same direct key");
+
+    let mut up = prefix(joined.local_pair, pa.3);
+    up.extend_from_slice(b"direct up");
+    player_udp.send_to(&up, pa.2).unwrap();
+    let mut buf = [0u8; 64];
+    let (n, _) = host_udp.recv_from(&mut buf).expect("host direct datagram");
+    assert_eq!(&buf[proto::UDP_HEADER..n], b"direct up");
+
+    let mut down = prefix(joined.peer_pair, ha.3);
+    down.extend_from_slice(b"direct down");
+    host_udp.send_to(&down, ha.2).unwrap();
+    let (n, _) = player_udp.recv_from(&mut buf).expect("player direct datagram");
+    assert_eq!(&buf[proto::UDP_HEADER..n], b"direct down");
+    joined.player.set_read_timeout(Some(Duration::from_secs(1))).ok();
+}

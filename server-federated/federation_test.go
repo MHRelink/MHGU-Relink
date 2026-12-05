@@ -141,6 +141,8 @@ func TestFederationV1ListAndJoin(t *testing.T) {
 		c.Federate = []Peer{{Addr: b.addr, Token: "tok", Name: "B"}}
 	})
 
+	// Direct UDP needs mutual configuration: B must know A's hub address too.
+	b.s.addPeer(Peer{Addr: a.addr, Token: "tok", Name: "A"})
 	hubs := listFedHubs(t, a, 0)
 	if len(hubs) != 1 {
 		t.Fatalf("A lists %d hubs, want 1", len(hubs))
@@ -228,6 +230,75 @@ func TestFederationV1ListAndJoin(t *testing.T) {
 	if err != nil || string(buf[:n]) != "udp down" {
 		t.Fatalf("player UDP read %q, %v", buf[:n], err)
 	}
+
+	// Direct UDP between the two games: both sides get the same pair id and direct key.
+	if localPair != peerPair {
+		t.Fatalf("federated join used different pair ids (%08x/%08x): direct UDP cannot work", localPair, peerPair)
+	}
+	query := func(pair uint32, secret uint64) []byte {
+		q := append(relayPrefix(pair, secret), []byte(peerQuery)...)
+		return append(q, make([]byte, 12)...)
+	}
+	playerUDP.SetDeadline(time.Now().Add(5 * time.Second))
+	hostUDP.SetDeadline(time.Now().Add(5 * time.Second))
+	playerUDP.WriteToUDP(query(localPair, localSecret), aUDP)
+	hostUDP.WriteToUDP(query(peerPair, hostSecret), bUDP)
+	type answer struct {
+		pair   uint32
+		secret uint64
+		addr   *net.UDPAddr
+		dkey   uint64
+	}
+	readAnswer := func(c *net.UDPConn) answer {
+		t.Helper()
+		c.SetReadDeadline(time.Now().Add(5 * time.Second))
+		for {
+			b := make([]byte, 64)
+			n, _, err := c.ReadFromUDP(b)
+			if err != nil {
+				t.Fatalf("no direct answer: %v", err)
+			}
+			if n != udpQuerySize || string(b[:4]) != peerAnswer {
+				continue
+			}
+			a := answer{pair: binary.LittleEndian.Uint32(b[4:]), secret: binary.LittleEndian.Uint64(b[8:]),
+				addr: &net.UDPAddr{IP: net.IP(append([]byte{}, b[16:20]...)), Port: int(binary.BigEndian.Uint16(b[20:22]))},
+				dkey: binary.LittleEndian.Uint64(b[24:])}
+			return a
+		}
+	}
+	pa, ha := readAnswer(playerUDP), readAnswer(hostUDP)
+	if pa.pair != localPair || pa.secret != localSecret || ha.pair != peerPair || ha.secret != hostSecret {
+		t.Fatalf("direct answers use the wrong pair/secret: player %+v host %+v", pa, ha)
+	}
+	if pa.dkey == 0 || pa.dkey != ha.dkey {
+		t.Fatalf("direct keys differ: %016x / %016x", pa.dkey, ha.dkey)
+	}
+	// The games now talk straight to each other with MHGR + pair + direct key.
+	readDirect := func(c *net.UDPConn, wantPair uint32, wantDKey uint64, want string) {
+		t.Helper()
+		c.SetReadDeadline(time.Now().Add(5 * time.Second))
+		for {
+			n, _, err := c.ReadFromUDP(buf)
+			if err != nil {
+				t.Fatalf("no direct datagram: %v", err)
+			}
+			if n == udpQuerySize && string(buf[:4]) == peerAnswer {
+				continue // a duplicate MHGP answer (the game accepts those too)
+			}
+			if n != udpHeader+len(want) || binary.LittleEndian.Uint32(buf[4:]) != wantPair ||
+				binary.LittleEndian.Uint64(buf[8:]) != wantDKey || string(buf[udpHeader:n]) != want {
+				t.Fatalf("direct datagram %q, %v", buf[:n], err)
+			}
+			return
+		}
+	}
+	if _, err := playerUDP.WriteToUDP(append(relayPrefix(localPair, pa.dkey), []byte("direct up")...), pa.addr); err != nil {
+		t.Fatalf("write direct: %v", err)
+	}
+	readDirect(hostUDP, peerPair, pa.dkey, "direct up")
+	hostUDP.WriteToUDP(append(relayPrefix(peerPair, pa.dkey), []byte("direct down")...), ha.addr)
+	readDirect(playerUDP, localPair, pa.dkey, "direct down")
 }
 
 func TestFederationV2Ed25519(t *testing.T) {

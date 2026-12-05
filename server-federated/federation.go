@@ -73,7 +73,23 @@ const (
 	tFedFindExt           = 48
 	tFedPresenceExt       = 49
 	tFedPresenceUpdateExt = 50
+	tFedPunchAsk          = 51
+	tFedPunchAddr         = 52
 )
+
+// A federated pair's direct-UDP (hole punching) state. The key is the player-side pair and secret of
+// the other server: A knows it as its bridge's remote pair/secret, B as its own pair's player secret.
+type punchState struct {
+	key         bridgeKey
+	peer        int
+	localPair   uint32
+	localSecret uint64
+	localAddr   *net.UDPAddr
+	remoteAddr  *net.UDPAddr
+	localAsked  bool
+	remoteAsked bool
+	sentAddr    string
+}
 
 type Peer struct {
 	Addr  string // host:port, or http://host:port (well-known)
@@ -689,7 +705,7 @@ func (s *Server) serveRequests(c *net.TCPConn, ip, peerTag string) {
 		rh := s.fed.get(hubID)
 		s.mu.Unlock()
 		if local {
-			s.join(c, lp, room, hubID, code, true)
+			s.join(c, lp, room, hubID, code, true, s.peerIndexByTag(peerTag))
 		} else if rh != nil {
 			s.federatedJoin(c, *rh, room, lp, code, rh.hops, true)
 		} else {
@@ -725,7 +741,7 @@ func (s *Server) serveRequests(c *net.TCPConn, ip, peerTag string) {
 			code = p[at : at+codeLen]
 		}
 		if origin == s.identity.ID {
-			s.join(c, lp, room, hubID, code, true)
+			s.join(c, lp, room, hubID, code, true, s.peerIndexByTag(peerTag))
 			return
 		}
 		if hops == 0 || hops > s.cfg.FederationTransitive {
@@ -766,6 +782,27 @@ func (s *Server) serveRequests(c *net.TCPConn, ip, peerTag string) {
 		var code [codeLen]byte
 		copy(code[:], p[:codeLen])
 		writeFrame(c, frame(tFedHubs, encodeHubs(s.fedLocalCode(code))))
+	case tFedPunchAsk:
+		if len(p) < 12 {
+			sendError(c, errBadReq)
+			return
+		}
+		pair := binary.LittleEndian.Uint32(p)
+		secret := binary.LittleEndian.Uint64(p[4:])
+		s.servePunchAsk(c, ip, peerTag, bridgeKey{pair, secret})
+	case tFedPunchAddr:
+		if len(p) < 26 {
+			sendError(c, errBadReq)
+			return
+		}
+		pair := binary.LittleEndian.Uint32(p)
+		secret := binary.LittleEndian.Uint64(p[4:])
+		var ip4 [4]byte
+		copy(ip4[:], p[12:16])
+		port := int(binary.BigEndian.Uint16(p[16:18]))
+		dkey := binary.LittleEndian.Uint64(p[18:26])
+		addr := &net.UDPAddr{IP: net.IP(ip4[:]), Port: port}
+		s.servePunchAddr(c, ip, peerTag, bridgeKey{pair, secret}, addr, dkey)
 	case tFedFindExt:
 		if len(p) < 10 {
 			sendError(c, errBadReq)
@@ -1750,6 +1787,11 @@ func (s *Server) federatedJoin(c *net.TCPConn, hub remoteHub, room [16]byte, lin
 	var localPair uint32
 	var localSecret uint64
 	s.mu.Lock()
+	// Direct UDP needs both games to know the same pair id. For a direct peer, reuse the peer's
+	// pair id when it is free here; a collision (very unlikely) keeps the legs distinct and relay-only.
+	if hub.hops == 0 && remotePair != 0 && s.pairs[remotePair] == nil && s.bridges[remotePair] == nil {
+		localPair = remotePair
+	}
 	for localPair == 0 || s.pairs[localPair] != nil || s.bridges[localPair] != nil {
 		localPair = uint32(rand64())
 	}
@@ -2597,4 +2639,304 @@ func (s *Server) candidateViews() []candidateView {
 			PublicKey: hexBytes(c.public[:])})
 	}
 	return out
+}
+
+// ---- federated direct UDP (hole punching) ---------------------------------
+//
+// The relay pair stays as the fallback. Each game asks its own server for the other end's public UDP
+// address (MHGQ). Only after both ends have asked do the servers exchange addresses (PUNCH_ADDR) and
+// give each game the other's address with one shared direct key. Direct datagrams then go straight
+// between the two games; each side keeps its own relay pair id, as the client expects.
+
+func (s *Server) peerIndexByTag(tag string) int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for i, p := range s.fed.peers {
+		if p.cfg.Key == tag || p.name == tag || (p.cfg.Key == "" && p.cfg.Name == tag) {
+			return i
+		}
+	}
+	return -1
+}
+
+func punchDKey(key bridgeKey) uint64 {
+	var raw [12]byte
+	binary.LittleEndian.PutUint32(raw[:], key.pair)
+	binary.LittleEndian.PutUint64(raw[4:], key.secret)
+	h := sha256.Sum256(append([]byte("MHGU federation direct:"), raw[:]...))
+	d := binary.LittleEndian.Uint64(h[:8])
+	if d == 0 {
+		d = 1
+	}
+	return d
+}
+
+// punchTarget maps a bridge key to this server's side of the pair.
+func (s *Server) punchTarget(key bridgeKey) (localPair uint32, localSecret uint64, peer int, localAddr *net.UDPAddr, ok bool) {
+	if local, found := s.bridgeByRemote[key]; found {
+		b := s.bridges[local]
+		if b != nil && b.local == key.pair {
+			return b.local, b.localSecret, b.peer, b.player, true
+		}
+	}
+	p := s.pairs[key.pair]
+	if p != nil && p.fedPlayer && p.secret[1] == key.secret {
+		return p.id, p.secret[0], p.peer, p.addr[0], true
+	}
+	return 0, 0, -1, nil, false
+}
+
+func cloneUDP(a *net.UDPAddr) *net.UDPAddr {
+	if a == nil {
+		return nil
+	}
+	c := *a
+	return &c
+}
+
+// startLocalPunch runs when a local game sends MHGQ for a federated pair: it records consent and
+// tells the peer (an authenticated short connection), or sends our address when the peer asked too.
+func (s *Server) startLocalPunch(key bridgeKey, localPair uint32, localSecret uint64, localAddr *net.UDPAddr) {
+	if localAddr == nil || localAddr.IP.To4() == nil || localPair != key.pair {
+		return // direct needs the same pair id on both legs; otherwise the relay carries the game
+	}
+	s.mu.Lock()
+	st := s.punches[key]
+	if st == nil {
+		st = &punchState{key: key, peer: -1}
+		s.punches[key] = st
+	}
+	st.localAsked = true
+	st.localPair, st.localSecret, st.localAddr = localPair, localSecret, cloneUDP(localAddr)
+	peer := st.peer
+	if peer < 0 {
+		// The bridge knows its peer; a federated pair learned it at join time.
+		if local, found := s.bridgeByRemote[key]; found {
+			if b := s.bridges[local]; b != nil {
+				peer = b.peer
+			}
+		} else if p := s.pairs[key.pair]; p != nil {
+			peer = p.peer
+		}
+		st.peer = peer
+	}
+	remote := cloneUDP(st.remoteAddr)
+	dkey := punchDKey(key)
+	needAddr := st.remoteAsked && st.sentAddr != localAddr.String()
+	needAsk := !st.remoteAsked
+	s.mu.Unlock()
+	if needAddr {
+		go s.sendPunchAddr(peer, key, localAddr, dkey)
+	}
+	if remote != nil {
+		s.sendDirectAnswer(localPair, localSecret, localAddr, remote, dkey)
+	}
+	if needAsk {
+		go s.sendPunchAsk(peer, key)
+	}
+}
+
+func (s *Server) sendPunchAsk(peer int, key bridgeKey) {
+	if peer < 0 {
+		return
+	}
+	c, err := s.fedPunchConnect(peer)
+	if err != nil {
+		return
+	}
+	defer c.Close()
+	payload := binary.LittleEndian.AppendUint32(nil, key.pair)
+	payload = binary.LittleEndian.AppendUint64(payload, key.secret)
+	if writeFrame(c, frame(tFedPunchAsk, payload)) != nil {
+		return
+	}
+	t, p, err := readFrame(c, fedMaxFrame)
+	if err != nil {
+		return
+	}
+	if t == tFedPunchAddr {
+		s.fedPunchAddrReceived(peer, key, p)
+	}
+}
+
+func (s *Server) sendPunchAddr(peer int, key bridgeKey, addr *net.UDPAddr, dkey uint64) {
+	if peer < 0 || addr == nil || addr.IP.To4() == nil {
+		return
+	}
+	c, err := s.fedPunchConnect(peer)
+	if err != nil {
+		return
+	}
+	defer c.Close()
+	payload := binary.LittleEndian.AppendUint32(nil, key.pair)
+	payload = binary.LittleEndian.AppendUint64(payload, key.secret)
+	payload = append(payload, addr.IP.To4()...)
+	payload = binary.BigEndian.AppendUint16(payload, uint16(addr.Port))
+	payload = binary.LittleEndian.AppendUint64(payload, dkey)
+	if writeFrame(c, frame(tFedPunchAddr, payload)) != nil {
+		return
+	}
+	if t, p, err := readFrame(c, fedMaxFrame); err == nil && t == tError && len(p) >= 4 {
+		return
+	}
+	s.mu.Lock()
+	if st := s.punches[key]; st != nil {
+		st.sentAddr = addr.String()
+	}
+	s.mu.Unlock()
+}
+
+func (s *Server) fedPunchConnect(peer int) (*net.TCPConn, error) {
+	p, err := s.peerSnapshot(peer)
+	if err != nil {
+		return nil, err
+	}
+	c, err := dialPeer(p, fedTimeout)
+	if err != nil {
+		return nil, err
+	}
+	if err := s.handshake(c, p, fedTimeout); err != nil {
+		c.Close()
+		return nil, err
+	}
+	return c, nil
+}
+
+func (s *Server) servePunchAsk(c *net.TCPConn, ip, peerTag string, key bridgeKey) {
+	tagPeer := s.peerIndexByTag(peerTag)
+	s.mu.Lock()
+	localPair, localSecret, peer, _, ok := s.punchTarget(key)
+	if !ok {
+		s.mu.Unlock()
+		sendError(c, errNotFound)
+		return
+	}
+	st := s.punches[key]
+	if st == nil {
+		st = &punchState{key: key, peer: -1}
+		s.punches[key] = st
+	}
+	st.remoteAsked = true
+	if st.peer < 0 {
+		st.peer = peer
+	}
+	if st.peer < 0 {
+		st.peer = tagPeer
+	}
+	peer = st.peer
+	if !st.localAsked || st.localAddr == nil {
+		s.mu.Unlock()
+		writeFrame(c, frame(tFedOK))
+		return
+	}
+	addr := cloneUDP(st.localAddr)
+	dkey := punchDKey(key)
+	st.localPair, st.localSecret = localPair, localSecret
+	st.sentAddr = addr.String()
+	s.mu.Unlock()
+	if addr.IP.To4() == nil {
+		writeFrame(c, frame(tFedOK))
+		return
+	}
+	payload := binary.LittleEndian.AppendUint32(nil, key.pair)
+	payload = binary.LittleEndian.AppendUint64(payload, key.secret)
+	payload = append(payload, addr.IP.To4()...)
+	payload = binary.BigEndian.AppendUint16(payload, uint16(addr.Port))
+	payload = binary.LittleEndian.AppendUint64(payload, dkey)
+	writeFrame(c, frame(tFedPunchAddr, payload))
+}
+
+func (s *Server) servePunchAddr(c *net.TCPConn, ip, peerTag string, key bridgeKey, addr *net.UDPAddr, dkey uint64) {
+	tagPeer := s.peerIndexByTag(peerTag)
+	s.mu.Lock()
+	localPair, localSecret, peer, localAddr, ok := s.punchTarget(key)
+	if !ok {
+		s.mu.Unlock()
+		sendError(c, errNotFound)
+		return
+	}
+	st := s.punches[key]
+	if st == nil {
+		st = &punchState{key: key, peer: -1}
+		s.punches[key] = st
+	}
+	st.remoteAsked = true
+	st.remoteAddr = cloneUDP(addr)
+	if st.peer < 0 {
+		st.peer = peer
+	}
+	if st.peer < 0 {
+		st.peer = tagPeer
+	}
+	peer = st.peer
+	if dkey == 0 {
+		dkey = punchDKey(key)
+	}
+	st.localPair, st.localSecret = localPair, localSecret
+	answer := st.localAsked && localAddr != nil
+	needAddr := st.localAsked && localAddr != nil && st.sentAddr != localAddr.String()
+	sentAddr := cloneUDP(st.localAddr)
+	s.mu.Unlock()
+	if answer {
+		s.sendDirectAnswer(localPair, localSecret, localAddr, cloneUDP(addr), dkey)
+	}
+	if needAddr {
+		go s.sendPunchAddr(peer, key, sentAddr, dkey)
+	}
+	writeFrame(c, frame(tFedOK))
+}
+
+// fedPunchAddrReceived handles an ADDR that arrived as the answer to our ASK.
+func (s *Server) fedPunchAddrReceived(peer int, key bridgeKey, p []byte) {
+	if len(p) < 26 {
+		return
+	}
+	var ip4 [4]byte
+	copy(ip4[:], p[12:16])
+	addr := &net.UDPAddr{IP: net.IP(ip4[:]), Port: int(binary.BigEndian.Uint16(p[16:18]))}
+	dkey := binary.LittleEndian.Uint64(p[18:26])
+	s.mu.Lock()
+	localPair, localSecret, _, localAddr, ok := s.punchTarget(key)
+	if !ok {
+		s.mu.Unlock()
+		return
+	}
+	st := s.punches[key]
+	if st == nil {
+		st = &punchState{key: key, peer: -1}
+		s.punches[key] = st
+	}
+	st.remoteAsked = true
+	st.remoteAddr = cloneUDP(addr)
+	if st.peer < 0 {
+		st.peer = peer
+	}
+	if dkey == 0 {
+		dkey = punchDKey(key)
+	}
+	answer := st.localAsked && localAddr != nil
+	needAddr := st.localAsked && localAddr != nil && st.sentAddr != localAddr.String()
+	st.localPair, st.localSecret = localPair, localSecret
+	s.mu.Unlock()
+	if answer {
+		s.sendDirectAnswer(localPair, localSecret, localAddr, cloneUDP(addr), dkey)
+	}
+	if needAddr {
+		go s.sendPunchAddr(peer, key, localAddr, dkey)
+	}
+}
+
+// sendDirectAnswer tells a local game the other end's public address and the shared direct key.
+func (s *Server) sendDirectAnswer(localPair uint32, localSecret uint64, localAddr, remoteAddr *net.UDPAddr, dkey uint64) {
+	if localAddr == nil || remoteAddr == nil || remoteAddr.IP.To4() == nil || s.udp == nil {
+		return
+	}
+	a := append([]byte{}, []byte(peerAnswer)...)
+	a = binary.LittleEndian.AppendUint32(a, localPair)
+	a = binary.LittleEndian.AppendUint64(a, localSecret)
+	a = append(a, remoteAddr.IP.To4()...)
+	a = binary.BigEndian.AppendUint16(a, uint16(remoteAddr.Port))
+	a = append(a, 0, 0)
+	a = binary.LittleEndian.AppendUint64(a, dkey)
+	s.udp.WriteToUDP(a, localAddr)
 }
