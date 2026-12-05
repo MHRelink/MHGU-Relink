@@ -730,9 +730,10 @@ impl Server {
         }
     }
 
-    async fn auto_add_inbound(&self, id: &str, game: &str, control: &str) {
+    async fn auto_add_inbound(&self, id: &str, pk: [u8; 32], game: &str, control: &str) {
         if !self.cfg.auto || id.is_empty() || game.is_empty() { return; }
         let mut fed = self.fed.write().await;
+        fed.set_peer_pub(id, pk);
         if fed.peers.len() >= 64 || fed.peers.iter().any(|p| p.id == id || p.addr == game) { return; }
         if !fed.allow.iter().any(|a| a == id) { fed.allow.push(id.to_string()); }
         fed.peers.push(crate::federation::Peer {
@@ -795,8 +796,8 @@ impl Server {
                 let acceptor = { s.fed.read().await.tls_acceptor.clone() };
                 let Ok(mut tls) = acceptor.accept(tcp).await else { return };
                 let allow = s.allow_snapshot().await;
-                let Ok((peer_id, game_ep, control_ep)) = crate::federation::server_handshake(&mut tls, &s.identity, &allow, &s.cfg.federation_name, &s.cfg.advertise).await else { return };
-                s.auto_add_inbound(&peer_id, &game_ep, &control_ep).await;
+                let Ok((peer_id, peer_pk, game_ep, control_ep)) = crate::federation::server_handshake(&mut tls, &s.identity, &allow, &s.cfg.federation_name, &s.cfg.advertise).await else { return };
+                s.auto_add_inbound(&peer_id, peer_pk, &game_ep, &control_ep).await;
                 let peer_idx = s.peer_index_by_id(&peer_id).await;
                 let (t, payload) = match read_frame_async_generic(&mut tls).await { Ok(v) => v, Err(_) => return };
                 match t {
@@ -831,10 +832,14 @@ impl Server {
                     p::T_FED_PEERS3 => {
                         let peers = {
                             let fed = s.fed.read().await;
-                            fed.peers.iter().map(|p| p::PeerAd {
-                                id: p.id.clone(), game_addr: p.addr.clone(),
-                                control_addr: crate::federation::Fed::control_addr(p),
-                                name: p.name.clone(), issued_at: p::now_unix(),
+                            fed.peers.iter().filter_map(|p| {
+                                let public = fed.peer_pub(&p.id)?;
+                                if public == [0u8; 32] { return None; }
+                                Some(p::PeerAd {
+                                    id: p.id.clone(), public, game_addr: p.addr.clone(),
+                                    control_addr: crate::federation::Fed::control_addr(p),
+                                    name: p.name.clone(), issued_at: p::now_unix(),
+                                })
                             }).collect::<Vec<_>>()
                         };
                         let payload = p::encode_peer_list(&peers);
@@ -1180,10 +1185,10 @@ impl Server {
 
     async fn federation_game(self: Arc<Self>, mut stream: TcpStream, hello: Vec<u8>) -> std::io::Result<()> {
         let allow = self.allow_snapshot().await;
-        let Ok((peer_id, game_ep, control_ep)) = crate::federation::server_auth(&mut stream, &self.identity, &allow, &hello, &self.cfg.federation_name, &self.cfg.advertise).await else {
+        let Ok((peer_id, peer_pk, game_ep, control_ep)) = crate::federation::server_auth(&mut stream, &self.identity, &allow, &hello, &self.cfg.federation_name, &self.cfg.advertise).await else {
             return Ok(());
         };
-        self.auto_add_inbound(&peer_id, &game_ep, &control_ep).await;
+        self.auto_add_inbound(&peer_id, peer_pk, &game_ep, &control_ep).await;
         let peer_idx = self.peer_index_by_id(&peer_id).await;
         let Ok((t, payload)) = read_frame_async_generic(&mut stream).await else { return Ok(()) };
         if t == p::T_FED_JOIN {

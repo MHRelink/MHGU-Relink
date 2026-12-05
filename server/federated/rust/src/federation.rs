@@ -141,6 +141,7 @@ pub struct Fed {
     pub game_endpoint: String,
     pub control_endpoint: String,
     pub remote: HashMap<u64, RemoteAd>,
+    peer_pubs: std::sync::Mutex<HashMap<String, [u8; 32]>>,
     pub aliases: HashMap<(String, u64), u64>,
     pub aliases_rev: HashMap<u64, (String, u64)>,
     pub tls_acceptor: TlsAcceptor,
@@ -188,6 +189,13 @@ impl ServerCertVerifier for NoVerify {
 }
 
 impl Fed {
+    pub fn set_peer_pub(&self, id: &str, pk: [u8; 32]) {
+        self.peer_pubs.lock().unwrap().insert(id.to_string(), pk);
+    }
+    pub fn peer_pub(&self, id: &str) -> Option<[u8; 32]> {
+        self.peer_pubs.lock().unwrap().get(id).copied()
+    }
+
     pub fn new(peers: Vec<Peer>, allow: Vec<String>, auto: bool, name: String, advertise: String,
                game_endpoint: String, control_endpoint: String, id: &Identity) -> std::io::Result<Self> {
         let certified = rcgen::generate_simple_self_signed(vec!["mhgu-hub".to_string()])
@@ -212,6 +220,7 @@ impl Fed {
             game_endpoint,
             control_endpoint,
             remote: HashMap::new(),
+            peer_pubs: std::sync::Mutex::new(HashMap::new()),
             aliases: HashMap::new(),
             aliases_rev: HashMap::new(),
             tls_acceptor: TlsAcceptor::from(Arc::new(server)),
@@ -263,7 +272,7 @@ fn nonce() -> [u8; p::FED_NONCE] {
     n
 }
 
-pub async fn server_handshake<S>(stream: &mut S, identity: &Identity, allow: &[String], name: &str, advert: &str) -> std::io::Result<(String, String, String)>
+pub async fn server_handshake<S>(stream: &mut S, identity: &Identity, allow: &[String], name: &str, advert: &str) -> std::io::Result<(String, [u8; 32], String, String)>
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
@@ -274,7 +283,7 @@ where
     server_auth(stream, identity, allow, &hello, name, advert).await
 }
 
-pub async fn server_auth<S>(stream: &mut S, identity: &Identity, allow: &[String], hello: &[u8], name: &str, advert: &str) -> std::io::Result<(String, String, String)>
+pub async fn server_auth<S>(stream: &mut S, identity: &Identity, allow: &[String], hello: &[u8], name: &str, advert: &str) -> std::io::Result<(String, [u8; 32], String, String)>
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
@@ -330,7 +339,7 @@ where
     }
     let _ = (name, advert, peer_name);
     write_frame(stream, &p::frame(p::T_FED_OK, &[])).await?;
-    Ok((peer_id, game_ep, control_ep))
+    Ok((peer_id, peer_pk, game_ep, control_ep))
 }
 
 pub async fn client_handshake<S>(stream: &mut S, identity: &Identity, peer_id: &str,
@@ -432,6 +441,7 @@ pub async fn control_connect(fed: &Fed, identity: &Identity, idx: usize) -> std:
     let server_name = ServerName::try_from("mhgu-hub").map_err(|_| bad("name"))?.to_owned();
     let mut tls = tokio::time::timeout(Duration::from_secs(3), fed.tls_connector.connect(server_name, tcp)).await??;
     let pubkey = client_handshake(&mut tls, identity, &peer.id, &fed.game_endpoint, &fed.control_endpoint).await?;
+    fed.set_peer_pub(&peer.id, pubkey);
     Ok((tls, pubkey))
 }
 
