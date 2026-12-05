@@ -256,7 +256,10 @@ impl HubAd {
         if now.abs_diff(self.issued_at) > AD_WINDOW_SECS {
             return false;
         }
-        if !info_ok(&self.info) || !code_ok(&self.code) {
+        if !info_ok(&self.info) {
+            return false;
+        }
+        if self.code.iter().any(|b| *b != 0) && !code_ok(&self.code) {
             return false;
         }
         let msg = hub_message(

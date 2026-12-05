@@ -1,5 +1,6 @@
 use std::time::Duration;
 
+use mhgu_hub::federation::Peer;
 use mhgu_hub::{Config, Server};
 
 fn arg(args: &mut impl Iterator<Item = String>, flag: &str) -> String {
@@ -18,8 +19,20 @@ async fn main() -> std::io::Result<()> {
             "-max-hubs" => cfg.max_hubs = arg(&mut args, "-max-hubs").parse().unwrap(),
             "-max-hubs-per-ip" => cfg.max_hubs_per_ip = arg(&mut args, "-max-hubs-per-ip").parse().unwrap(),
             "-list-max" => cfg.list_max = arg(&mut args, "-list-max").parse().unwrap(),
+            "-federation-name" => cfg.federation_name = arg(&mut args, "-federation-name"),
+            "-advertise" => cfg.advertise = arg(&mut args, "-advertise"),
+            "-federation-allow" => cfg.allow.push(arg(&mut args, "-federation-allow")),
+            "-federation-auto" => cfg.auto = true,
+            "-federate" => {
+                let v = arg(&mut args, "-federate");
+                let mut it = v.splitn(3, ',');
+                let addr = it.next().unwrap_or_default().to_string();
+                let id = it.next().unwrap_or_default().to_string();
+                let name = it.next().map(|s| s.to_string()).unwrap_or_else(|| addr.clone());
+                cfg.peers.push(Peer { addr, id, name, control: String::new() });
+            }
             "-h" | "--help" => {
-                println!("mhgu-hub (Rust, MHGF v3) -addr :39510 -control :39514 -identity FILE");
+                println!("mhgu-hub (Rust, MHGF v3) -addr :39510 -control :39514 -identity FILE\n  -federate ADDR,ID[,NAME]  -federation-allow ID  -federation-auto");
                 return Ok(());
             }
             other => {

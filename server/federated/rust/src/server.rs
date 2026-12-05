@@ -13,6 +13,7 @@ use tokio::sync::{mpsc, oneshot, Mutex, RwLock};
 
 use crate::identity::Identity;
 use crate::protocol as p;
+use crate::protocol::HubAd;
 
 #[derive(Clone)]
 pub struct Config {
@@ -24,6 +25,11 @@ pub struct Config {
     pub list_max: usize,
     pub handshake: Duration,
     pub ping_every: Duration,
+    pub federation_name: String,
+    pub advertise: String,
+    pub peers: Vec<crate::federation::Peer>,
+    pub allow: Vec<String>,
+    pub auto: bool,
 }
 
 impl Default for Config {
@@ -37,6 +43,11 @@ impl Default for Config {
             list_max: 18,
             handshake: Duration::from_secs(10),
             ping_every: Duration::from_secs(15),
+            federation_name: String::new(),
+            advertise: String::new(),
+            peers: Vec::new(),
+            allow: Vec::new(),
+            auto: false,
         }
     }
 }
@@ -76,7 +87,9 @@ pub struct Server {
     pending: Mutex<HashMap<u64, Pending>>,
     pairs: Mutex<HashMap<u32, Arc<Pair>>>,
     udp: Arc<UdpSocket>,
+    fed: RwLock<crate::federation::Fed>,
     addr: SocketAddr,
+    control_addr: SocketAddr,
     rng: AtomicU64,
 }
 
@@ -89,6 +102,13 @@ impl Server {
         let udp = UdpSocket::bind(("0.0.0.0", port)).await?;
         let udp = Arc::new(udp);
         let local = listener.local_addr()?;
+        let fed = crate::federation::Fed::new(
+            cfg.peers.clone(), cfg.allow.clone(), cfg.auto,
+            cfg.federation_name.clone(), cfg.advertise.clone(), &identity,
+        )?;
+        let control_bind = if cfg.control.starts_with(':') { format!("0.0.0.0{}", cfg.control) } else { cfg.control.clone() };
+        let control = TcpListener::bind(&control_bind).await?;
+        let control_addr = control.local_addr()?;
         let server = Arc::new(Self {
             cfg,
             identity,
@@ -97,17 +117,23 @@ impl Server {
             pending: Mutex::new(HashMap::new()),
             pairs: Mutex::new(HashMap::new()),
             udp: Arc::clone(&udp),
+            fed: RwLock::new(fed),
             addr: local,
+            control_addr,
             rng: AtomicU64::new(1),
         });
         let s = Arc::clone(&server);
         tokio::spawn(async move { s.accept_loop(listener).await });
         let s = Arc::clone(&server);
         tokio::spawn(async move { s.udp_loop().await });
+        let s = Arc::clone(&server);
+        tokio::spawn(async move { s.control_loop(control).await });
         Ok(server)
     }
 
     pub fn addr(&self) -> SocketAddr { self.addr }
+
+    pub fn control_addr(&self) -> SocketAddr { self.control_addr }
 
     pub fn identity(&self) -> &Identity {
         &self.identity
@@ -175,15 +201,76 @@ impl Server {
         }
     }
 
+    async fn control_loop(self: Arc<Self>, listener: TcpListener) {
+        loop {
+            let Ok((tcp, _)) = listener.accept().await else { continue };
+            let s = Arc::clone(&self);
+            tokio::spawn(async move {
+                let fed = s.fed.read().await;
+                let Ok(mut tls) = fed.tls_acceptor.accept(tcp).await else { return };
+                drop(fed);
+                if crate::federation::server_handshake(&mut tls, &s.identity, &s.cfg.allow, &s.cfg.federation_name, &s.cfg.advertise).await.is_err() {
+                    return;
+                }
+                let (t, payload) = match read_frame_async_generic(&mut tls).await { Ok(v) => v, Err(_) => return };
+                if t != p::T_FED_LIST || payload.len() < 16 { return; }
+                let mut room = [0u8; 16];
+                room.copy_from_slice(&payload[..16]);
+                let hubs = s.hubs.read().await;
+                let ads: Vec<HubAd> = hubs.values()
+                    .filter(|h| h.room == room)
+                    .take(p::FED_HUBS_MAX)
+                    .map(|h| HubAd::sign(&s.identity, room, h.id, h.link_proto, h.code, h.info, 0))
+                    .collect();
+                let _ = write_frame_generic(&mut tls, &p::frame(p::T_FED_HUBS3, &[&p::encode_hubs3(&ads)])).await;
+            });
+        }
+    }
+
+    async fn refresh(&self, room: [u8; 16]) {
+        let n = self.fed.read().await.peers.len();
+        let mut all = Vec::new();
+        for idx in 0..n {
+            let res = {
+                let fed = self.fed.read().await;
+                crate::federation::query_hubs(&fed, &self.identity, idx, room).await
+            };
+            match res {
+                Ok(ads) => all.push((idx, ads)),
+                Err(e) => eprintln!("[fed] list {} failed: {e}", idx),
+            }
+        }
+        let mut f = self.fed.write().await;
+        let avoid: Vec<u64> = self.hubs.read().await.keys().copied().collect();
+        for (idx, ads) in all {
+            for ad in ads {
+                if !ad.verify() {
+                    continue;
+                }
+                let aid = f.alias_for(&ad.origin, ad.hub_id, &avoid);
+                f.remote.insert(aid, crate::federation::RemoteAd {
+                    alias: aid, peer: idx, ad: ad.clone(), room, seen: Instant::now(),
+                });
+            }
+        }
+    }
+
     fn group(&self, proto: u16) -> u16 { proto } // link pool is added with settings
 
     async fn list(&self, stream: &mut TcpStream, link_proto: u16, room: [u8; 16]) -> std::io::Result<()> {
+        self.refresh(room).await;
         let hubs = self.hubs.read().await;
         let mut entries = Vec::new();
         for h in hubs.values() {
             if h.room == room {
                 entries.push((h.id, h.info, h.link_proto, h.code));
             }
+        }
+        drop(hubs);
+        let mut remote = self.fed.write().await.in_room(&room);
+        remote.truncate(self.cfg.list_max);
+        for r in remote {
+            entries.push((r.alias, r.ad.info, r.ad.link_proto, r.ad.code));
         }
         entries.sort_by_key(|e| e.0);
         entries.truncate(self.cfg.list_max);
@@ -426,4 +513,19 @@ async fn write_frame_owned<W: tokio::io::AsyncWrite + Unpin>(w: &mut W, data: &[
 
 async fn send_error_owned<W: tokio::io::AsyncWrite + Unpin>(w: &mut W, code: u32) -> std::io::Result<()> {
     write_frame_owned(w, &p::frame(p::T_ERROR, &[&code.to_le_bytes()])).await
+}
+
+
+async fn read_frame_async_generic<S>(s: &mut S) -> std::io::Result<(u8, Vec<u8>)>
+where S: tokio::io::AsyncRead + Unpin {
+    use tokio::io::AsyncReadExt;
+    let mut h=[0u8;4]; s.read_exact(&mut h).await?;
+    let n=u32::from_le_bytes(h);
+    if n<1 || n>p::FED_MAX_FRAME+1 { return Err(std::io::Error::new(std::io::ErrorKind::InvalidData,"frame")); }
+    let mut b=vec![0u8;n as usize]; s.read_exact(&mut b).await?;
+    Ok((b[0],b[1..].to_vec()))
+}
+async fn write_frame_generic<S>(s: &mut S, d: &[u8]) -> std::io::Result<()>
+where S: tokio::io::AsyncWrite + Unpin {
+    use tokio::io::AsyncWriteExt; s.write_all(d).await
 }

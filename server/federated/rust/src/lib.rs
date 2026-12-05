@@ -6,6 +6,7 @@
 //! advertisements. The asynchronous server is built on top.
 
 pub mod identity;
+pub mod federation;
 pub mod protocol;
 pub mod server;
 
