@@ -225,7 +225,7 @@ where
     Ok(peer_id)
 }
 
-pub async fn client_handshake<S>(stream: &mut S, identity: &Identity, peer_id: &str) -> std::io::Result<()>
+pub async fn client_handshake<S>(stream: &mut S, identity: &Identity, peer_id: &str) -> std::io::Result<[u8;32]>
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
@@ -267,7 +267,7 @@ where
     if t != p::T_FED_OK {
         return Err(bad("auth refused"));
     }
-    Ok(())
+    Ok(b_pk)
 }
 
 fn auth_parts<'a>(pk_b: &'a [u8; 32], pk_a: &'a [u8; 32], a_nonce: &'a [u8], b_nonce: &'a [u8], id_b: &'a str, id_a: &'a str) -> [&'a [u8]; 7] {
@@ -300,18 +300,18 @@ fn bad(msg: &str) -> std::io::Error {
     std::io::Error::new(std::io::ErrorKind::InvalidData, msg.to_string())
 }
 
-pub async fn control_connect(fed: &Fed, identity: &Identity, idx: usize) -> std::io::Result<tokio_rustls::client::TlsStream<TcpStream>> {
+pub async fn control_connect(fed: &Fed, identity: &Identity, idx: usize) -> std::io::Result<(tokio_rustls::client::TlsStream<TcpStream>, [u8;32])> {
     let peer = fed.peers.get(idx).ok_or_else(|| bad("peer"))?;
     let addr = Fed::control_addr(peer);
     let tcp = tokio::time::timeout(Duration::from_secs(3), TcpStream::connect(&addr)).await??;
     let server_name = ServerName::try_from("mhgu-hub").map_err(|_| bad("name"))?.to_owned();
     let mut tls = tokio::time::timeout(Duration::from_secs(3), fed.tls_connector.connect(server_name, tcp)).await??;
-    client_handshake(&mut tls, identity, &peer.id).await?;
-    Ok(tls)
+    let pubkey = client_handshake(&mut tls, identity, &peer.id).await?;
+    Ok((tls, pubkey))
 }
 
 pub async fn query_hubs(fed: &Fed, identity: &Identity, idx: usize, room: [u8; 16]) -> std::io::Result<Vec<HubAd>> {
-    let mut s = control_connect(fed, identity, idx).await?;
+    let (mut s, _) = control_connect(fed, identity, idx).await?;
     let mut req = Vec::new();
     req.extend_from_slice(&room);
     req.extend_from_slice(&4u16.to_le_bytes());
@@ -325,9 +325,20 @@ pub async fn query_hubs(fed: &Fed, identity: &Identity, idx: usize, room: [u8; 1
 
 
 pub async fn query_code(fed: &Fed, identity: &Identity, idx: usize, code: [u8; p::CODE_LEN]) -> std::io::Result<Vec<HubAd>> {
-    let mut s = control_connect(fed, identity, idx).await?;
+    let (mut s, _) = control_connect(fed, identity, idx).await?;
     write_frame(&mut s, &p::frame(p::T_FED_FIND, &[&code])).await?;
     let (t, payload) = read_frame(&mut s, p::FED_MAX_FRAME).await?;
     if t != p::T_FED_HUBS3 { return Err(bad("not signed hubs")); }
     Ok(p::parse_hubs3(&payload))
+}
+
+
+pub async fn query_peers(fed: &Fed, identity: &Identity, idx: usize) -> std::io::Result<Vec<p::PeerAd>> {
+    let (mut s, _pubkey) = control_connect(fed, identity, idx).await?;
+    write_frame(&mut s, &p::frame(p::T_FED_PEERS3, &[])).await?;
+    let (t, payload) = read_frame(&mut s, p::FED_MAX_FRAME).await?;
+    if t != p::T_FED_PEERS3_SIG {
+        return Err(bad("not signed peers"));
+    }
+    p::verify_peer_list(&payload).ok_or_else(|| bad("bad peer list signature"))
 }

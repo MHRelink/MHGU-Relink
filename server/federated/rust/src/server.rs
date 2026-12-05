@@ -142,6 +142,8 @@ impl Server {
         tokio::spawn(async move { s.udp_loop().await });
         let s = Arc::clone(&server);
         tokio::spawn(async move { s.control_loop(control).await });
+        let s = Arc::clone(&server);
+        tokio::spawn(async move { s.gossip_loop().await });
         Ok(server)
     }
 
@@ -218,6 +220,34 @@ impl Server {
         }
     }
 
+    async fn gossip_loop(self: Arc<Self>) {
+        loop {
+            let n = self.fed.read().await.peers.len();
+            let mut introduced = Vec::new();
+            for idx in 0..n {
+                let res = { let fed = self.fed.read().await; crate::federation::query_peers(&fed, &self.identity, idx).await };
+                if let Ok(peers) = res { introduced.extend(peers); }
+            }
+            if !introduced.is_empty() {
+                let mut fed = self.fed.write().await;
+                if fed.auto {
+                    for p in introduced {
+                        if p.id.is_empty() || fed.peers.iter().any(|x| x.id == p.id || x.addr == p.game_addr) {
+                            continue;
+                        }
+                        if fed.peers.len() >= 64 { break; }
+                        fed.allow.push(p.id.clone());
+                        fed.peers.push(crate::federation::Peer {
+                            addr: p.game_addr, id: p.id, name: if p.name.is_empty() { p.control_addr.clone() } else { p.name },
+                            control: p.control_addr,
+                        });
+                    }
+                }
+            }
+            tokio::time::sleep(Duration::from_secs(30)).await;
+        }
+    }
+
     async fn control_loop(self: Arc<Self>, listener: TcpListener) {
         loop {
             let Ok((tcp, _)) = listener.accept().await else { continue };
@@ -241,6 +271,17 @@ impl Server {
                     let id = s.codes.lock().await.get(&code).copied();
                     let hubs = s.hubs.read().await;
                     id.and_then(|id| hubs.get(&id).map(|h| vec![HubAd::sign(&s.identity, h.room, h.id, h.link_proto, h.code, h.info, 0)])).unwrap_or_default()
+                } else if t == p::T_FED_PEERS3 {
+                    let fed = s.fed.read().await;
+                    let peers: Vec<p::PeerAd> = fed.peers.iter().map(|p| p::PeerAd {
+                        id: p.id.clone(), game_addr: p.addr.clone(),
+                        control_addr: crate::federation::Fed::control_addr(p),
+                        name: p.name.clone(), issued_at: p::now_unix(),
+                    }).collect();
+                    let payload = p::encode_peer_list(&peers);
+                    let signed = p::sign_peer_list(&s.identity, &payload);
+                    let _ = write_frame_generic(&mut tls, &p::frame(p::T_FED_PEERS3_SIG, &[&signed])).await;
+                    return;
                 } else { return; };
                 let _ = write_frame_generic(&mut tls, &p::frame(p::T_FED_HUBS3, &[&p::encode_hubs3(&ads)])).await;
             });

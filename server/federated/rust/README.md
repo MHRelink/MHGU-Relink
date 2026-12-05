@@ -14,6 +14,7 @@ same as [`../../original/`](../../original/); the federation layer targets **MHG
 - **federated JOIN proxy** over a plaintext v3 game connection: remote hub alias,
   INCOMING/ATTACH/SPLICED, TCP splice and UDP prefix bridge
 - federated FIND: local code first, then signed `HUBS3` from peers
+- signed `PEERS3` introductions and `-federation-auto` automatic peer/mesh join
 - tests: local host/list/join, v3 TLS signed list, and a full federated join
 
 ## In progress

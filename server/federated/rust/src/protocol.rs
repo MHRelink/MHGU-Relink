@@ -465,3 +465,78 @@ mod tests {
         assert_eq!(header.link_proto, 4);
     }
 }
+
+#[derive(Clone, Debug)]
+pub struct PeerAd {
+    pub id: String,
+    pub game_addr: String,
+    pub control_addr: String,
+    pub name: String,
+    pub issued_at: u64,
+}
+
+pub fn encode_peer_list(peers: &[PeerAd]) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.extend_from_slice(&(peers.len().min(256) as u32).to_le_bytes());
+    for p in peers.iter().take(256) {
+        for f in [p.id.as_bytes(), p.game_addr.as_bytes(), p.control_addr.as_bytes(), p.name.as_bytes()] {
+            let f = &f[..f.len().min(255)];
+            out.push(f.len() as u8);
+            out.extend_from_slice(f);
+        }
+        out.extend_from_slice(&p.issued_at.to_le_bytes());
+    }
+    out
+}
+
+pub fn parse_peer_list(p: &[u8]) -> Vec<PeerAd> {
+    if p.len() < 4 { return Vec::new(); }
+    let n = (u32::from_le_bytes(p[..4].try_into().unwrap()) as usize).min(256);
+    let mut at = 4;
+    let mut out = Vec::new();
+    for _ in 0..n {
+        let mut f = Vec::new();
+        for _ in 0..4 {
+            if at >= p.len() { return out; }
+            let l = p[at] as usize; at += 1;
+            if at + l > p.len() { return out; }
+            f.push(String::from_utf8_lossy(&p[at..at+l]).into_owned()); at += l;
+        }
+        if at + 8 > p.len() { return out; }
+        let issued_at = u64::from_le_bytes(p[at..at+8].try_into().unwrap()); at += 8;
+        out.push(PeerAd { id: f[0].clone(), game_addr: f[1].clone(), control_addr: f[2].clone(), name: f[3].clone(), issued_at });
+    }
+    out
+}
+
+pub fn sign_peer_list(identity: &Identity, payload: &[u8]) -> Vec<u8> {
+    let issued = now_unix();
+    let mut body = Vec::new();
+    body.push(identity.id.len() as u8);
+    body.extend_from_slice(identity.id.as_bytes());
+    body.extend_from_slice(&identity.public);
+    body.extend_from_slice(&issued.to_le_bytes());
+    body.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+    body.extend_from_slice(payload);
+    let sig = identity.sign(&[PEER_AD_SALT, &identity.id.as_bytes(), &identity.public, &issued.to_le_bytes(), payload]);
+    body.extend_from_slice(&sig);
+    body
+}
+
+pub fn verify_peer_list(body: &[u8]) -> Option<Vec<PeerAd>> {
+    if body.len() < 1 + 32 + 8 + 4 + 64 { return None; }
+    let il = body[0] as usize;
+    let mut at = 1;
+    if body.len() < at + il + 32 + 8 + 4 + 64 { return None; }
+    let id = String::from_utf8_lossy(&body[at..at+il]).into_owned(); at += il;
+    let mut pk = [0u8;32]; pk.copy_from_slice(&body[at..at+32]); at += 32;
+    let issued = u64::from_le_bytes(body[at..at+8].try_into().ok()?); at += 8;
+    if now_unix().abs_diff(issued) > AD_WINDOW_SECS { return None; }
+    let plen = u32::from_le_bytes(body[at..at+4].try_into().ok()?) as usize; at += 4;
+    if at + plen + 64 > body.len() { return None; }
+    let payload = &body[at..at+plen]; at += plen;
+    let mut sig=[0u8;64]; sig.copy_from_slice(&body[at..at+64]);
+    if identity_id(&pk) != id { return None; }
+    if !Identity::verify(&pk, &[PEER_AD_SALT, id.as_bytes(), &pk, &issued.to_le_bytes(), payload], &sig) { return None; }
+    Some(parse_peer_list(payload))
+}
