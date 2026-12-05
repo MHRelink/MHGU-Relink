@@ -199,13 +199,12 @@ v3 要求所有实现支持：
 
 - [x] Go `server/federated/go`：控制端口 TLS、HELLO3、签名 HUBS3/FIND/PEERS3、JOIN v3、直连与自动组网
 - [x] Python `server/federated/python`：同上
-- [~] Rust `server/federated/rust`：TLS 控制面、签名 LIST/FIND、联邦 JOIN、PEERS3 自动组网已实现；
-      跨服打洞/presence/web 待补
+- [x] Rust `server/federated/rust`：TLS 控制面、签名 LIST/FIND、联邦 JOIN、PEERS3 自动组网、
+      直连/传递打洞、presence 已实现；web/well-known/admin 按范围明确不实现
 - [ ] Rust：tokio 大厅协议、TLS 控制端口、HELLO3、PEERS3、直连与自动组网
-- [x] 互操作矩阵：Go↔Python v3（LIST/JOIN/TCP+UDP）已实测；v2(min=2) 兼容保留
-- [ ] Rust 与 Go/Python v3 互操作（PEERS3/HELLO3 线格式已对齐）
+- [x] 互操作矩阵：Go↔Python、Go↔Rust、Python↔Rust 的 v3 LIST/JOIN/跨服直连已实测；v2(min=2) 兼容保留
 - [ ] `peer-probe` 增加 `-v3` / TLS 控制探测
-- [ ] 管理页显示 peer 版本、控制地址、签名状态
+- [x] Go/Python 管理页显示 peer 版本/降级；Rust 不提供 web（按范围）
 
 ## 8. 安全边界
 
