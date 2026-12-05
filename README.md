@@ -693,7 +693,7 @@ buttons), and screenshots come out black there.
 | `server/federated/go/` | Go federation implementation, see [server/federated/go/README.md](server/federated/go/README.md) |
 | `server/federated/python/` | Python federation implementation, see [server/federated/python/README.md](server/federated/python/README.md) |
 | `server/federated/rust/` | Rust/tokio MHGF v3 implementation, see [server/federated/rust/README.md](server/federated/rust/README.md) |
-| `docs/FEDERATION.md` | MHGF v2/v3 wire format |
+| `docs/FEDERATION.md` | current MHGF v3 wire format (v2 compatibility included) |
 | `docs/FEDERATION-V3.md` | MHGF v3 design: TLS control plane, signed advertisements, v3-only default |
 | `tests/` | host-only tests (settings, settings menu, translations) that need no game files |
 | `third_party/` | pinned sources of the libraries built in (SDL3, shaderc, FFmpeg, ImGui, FSR) |

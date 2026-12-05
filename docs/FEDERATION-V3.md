@@ -4,8 +4,8 @@
 目标：把已经落地的跨服直连、传递直连、PEERS 自动组网正式收进 v3，同时补上**控制面 TLS**、
 **带 origin 签名的广告**、**默认只允许 v3**。继续兼容 v2（显式开启），**彻底移除 v1**。
 
-> 本文是 v3 的目标规范；`docs/FEDERATION.md` 记录当前已实现的 v1/v2 线格式。两者冲突时，
-> 新实现以本文为准，v2 路径保持现状。
+> `docs/FEDERATION.md` 是当前 MHGF v3 的规范化线格式；本文保留设计动机、版本策略、
+> 迁移清单和安全边界。线格式细节以 `FEDERATION.md` 为准。
 
 ## 1. 版本策略
 
@@ -139,11 +139,11 @@ HubAd:
 |---:|---|---|
 | 60 | `HUBS3` | `u32 count | count × HubAd` |
 | 61 | `HUBS_EXT3` | `u32 count | count × HubAd`（`hops` 有意义） |
-| 62 | `PEERS3` | `u32 count | count × PeerAd` |
+| 62 | `PEERS3` | 请求，空 payload |
 | 63 | `PEERS3_SIG` | `u8 id_len|id | pk[32] | u64 issued_at | payload | sig[64]` |
 
-`LIST3` / `FIND3` / `LIST_EXT3` / `FIND_EXT3` 在 v3 控制连接上沿用 v2 的请求负载，
-响应改用 `HUBS3` / `HUBS_EXT3`。v2 连接继续用 39/46。
+v3 控制连接上 `LIST`/`FIND`/`LIST_EXT`/`FIND_EXT` 沿用 v2 的请求类型和负载，
+响应改用 `HUBS3`/`HUBS_EXT3`；没有单独的 `LIST3` 类型。v2 连接继续用 39/46。
 
 ### 4.3 PEERS3
 
@@ -157,7 +157,8 @@ PeerAd:
   u64 issued_at
 ```
 
-整个 `PEERS3` 负载再由回答方签名（`PEERS3_SIG`）。接收方：
+整个 `PEERS3` 负载再由回答方签名（`PEERS3_SIG`）。签名信封没有 body 长度前缀：
+`sig[64]` 之前的全部剩余字节就是 `payload`。接收方：
 
 - 验回答方 id/公钥/签名；
 - 介绍项进入候选表；
@@ -174,7 +175,7 @@ v3 要求所有实现支持：
 - `PEERS3` 自动发现 + `-federation-auto` 自动组网
 - HELLO3 携带 endpoint/control_endpoint，种子服可零预配置学习入站成员
 
-线格式与当前 `docs/FEDERATION.md` 第 6.1/6.2 节相同，仅握手版本和广告签名变化。
+线格式与 `docs/FEDERATION.md` 第 8、9 节相同，仅握手版本和广告签名变化。
 
 ## 6. 迁移与兼容
 

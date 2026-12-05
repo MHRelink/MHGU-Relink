@@ -6,8 +6,8 @@
 UDP 默认走两段中继，路径上的服务器互相 `-federate` 且双方游戏都开 Direct 时支持跨服打洞
 （直连和传递链路都有效，失败回退中继）。
 
-- 协议规范：[`../../../docs/FEDERATION-V3.md`](../../../docs/FEDERATION-V3.md)
-- v2 线格式（兼容路径）：[`../../../docs/FEDERATION.md`](../../../docs/FEDERATION.md)
+- v3 线格式（规范）：[`../../../docs/FEDERATION.md`](../../../docs/FEDERATION.md)
+- v3 设计与迁移清单：[`../../../docs/FEDERATION-V3.md`](../../../docs/FEDERATION-V3.md)
 - 其他实现：[`../../original/`](../../original)、[`../go/`](../go)、[`../rust/`](../rust)
 
 ## v3 要点

@@ -8,8 +8,8 @@ PEERS3 自动组网）。玩家仍然只连接自己的服务器；列表里会�
 - 原版参考实现：`../../original/`（不含联邦，保持不动）
 - Rust 联邦实现：`../rust/`（同一套 MHGF 线格式）
 - Python 联邦实现：`../python/`（同一套 MHGF 线格式）
-- **v3 协议规范**：[`docs/FEDERATION-V3.md`](../../../docs/FEDERATION-V3.md)
-- **v2 线格式（兼容）**：[`docs/FEDERATION.md`](../../../docs/FEDERATION.md)
+- **v3 线格式（规范）**：[`docs/FEDERATION.md`](../../../docs/FEDERATION.md)
+- **v3 设计与迁移清单**：[`docs/FEDERATION-V3.md`](../../../docs/FEDERATION-V3.md)
 - 可运行示例：[`examples/`](examples/)
 
 ## 构建与测试
