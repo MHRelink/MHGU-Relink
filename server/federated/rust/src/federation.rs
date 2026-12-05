@@ -332,6 +332,49 @@ pub async fn query_code(fed: &Fed, identity: &Identity, idx: usize, code: [u8; p
     Ok(p::parse_hubs3(&payload))
 }
 
+fn ext_req(prefix: &[u8], depth: u8, path: &[String]) -> Vec<u8> {
+    let mut req = prefix.to_vec();
+    req.push(depth);
+    let n = path.len().min(255);
+    req.push(n as u8);
+    for x in path.iter().take(255) {
+        let b = x.as_bytes();
+        let b = &b[..b.len().min(255)];
+        req.push(b.len() as u8);
+        req.extend_from_slice(b);
+    }
+    req
+}
+
+pub async fn query_hubs_ext(fed: &Fed, identity: &Identity, idx: usize, room: [u8; 16], depth: u8, path: &[String]) -> std::io::Result<Vec<HubAd>> {
+    let (mut s, _) = control_connect(fed, identity, idx).await?;
+    let mut prefix = Vec::new();
+    prefix.extend_from_slice(&room);
+    prefix.extend_from_slice(&4u16.to_le_bytes());
+    let req = ext_req(&prefix, depth, path);
+    write_frame(&mut s, &p::frame(p::T_FED_LIST_EXT, &[&req])).await?;
+    let (t, payload) = read_frame(&mut s, p::FED_MAX_FRAME).await?;
+    if t != p::T_FED_HUBS_EXT3 { return Err(bad("not signed ext hubs")); }
+    Ok(p::parse_hubs3(&payload))
+}
+
+pub async fn query_code_ext(fed: &Fed, identity: &Identity, idx: usize, code: [u8; p::CODE_LEN], depth: u8, path: &[String]) -> std::io::Result<Vec<HubAd>> {
+    let (mut s, _) = control_connect(fed, identity, idx).await?;
+    let req = ext_req(&code, depth, path);
+    write_frame(&mut s, &p::frame(p::T_FED_FIND_EXT, &[&req])).await?;
+    let (t, payload) = read_frame(&mut s, p::FED_MAX_FRAME).await?;
+    if t != p::T_FED_HUBS_EXT3 { return Err(bad("not signed ext hubs")); }
+    Ok(p::parse_hubs3(&payload))
+}
+
+pub fn parse_punch_addr(p: &[u8]) -> Option<(std::net::SocketAddr, u64)> {
+    if p.len() < 26 { return None; }
+    let ip = std::net::Ipv4Addr::new(p[12], p[13], p[14], p[15]);
+    let port = u16::from_be_bytes([p[16], p[17]]);
+    let dkey = u64::from_le_bytes(p[18..26].try_into().ok()?);
+    Some((std::net::SocketAddr::from((ip, port)), dkey))
+}
+
 
 pub async fn query_peers(fed: &Fed, identity: &Identity, idx: usize) -> std::io::Result<Vec<p::PeerAd>> {
     let (mut s, _pubkey) = control_connect(fed, identity, idx).await?;

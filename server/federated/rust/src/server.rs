@@ -1,8 +1,10 @@
 //! Async hub server: the game-facing protocol from `server/original/server.go`.
 //! Federation v3 is layered on top in later modules.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::future::Future;
 use std::net::SocketAddr;
+use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -30,6 +32,10 @@ pub struct Config {
     pub peers: Vec<crate::federation::Peer>,
     pub allow: Vec<String>,
     pub auto: bool,
+    /// Extra hops for hub advertisements, transitive joins and punch forwarding.
+    pub transitive: u8,
+    pub federation_presence: bool,
+    pub max_presence: usize,
 }
 
 impl Default for Config {
@@ -48,6 +54,9 @@ impl Default for Config {
             peers: Vec::new(),
             allow: Vec::new(),
             auto: false,
+            transitive: 0,
+            federation_presence: true,
+            max_presence: 2000,
         }
     }
 }
@@ -73,6 +82,7 @@ struct PairState {
     direct: [bool; 2],
     hub: u64,
     fed_player: bool,
+    peer: i32,
     started: Instant,
 }
 
@@ -86,7 +96,67 @@ struct Bridge {
     remote: u32,
     remote_secret: u64,
     peer_udp: SocketAddr,
+    peer: i32,
+    local_peer: i32,
+    player_is_peer: bool,
+    hops: u8,
     player: Mutex<Option<SocketAddr>>,
+}
+
+struct PunchState {
+    peer: i32,
+    local_pair: u32,
+    local_secret: u64,
+    local_addr: Option<SocketAddr>,
+    remote_addr: Option<SocketAddr>,
+    local_asked: bool,
+    remote_asked: bool,
+    sent_addr: Option<SocketAddr>,
+    hops: u8,
+    dkey: u64,
+}
+
+struct Punch {
+    state: Mutex<PunchState>,
+}
+
+#[derive(Clone, Default)]
+struct LocalPresence {
+    friends: HashSet<[u8; p::FRIEND_LEN]>,
+    removed: HashSet<[u8; p::FRIEND_LEN]>,
+    state: u8,
+    code: [u8; p::CODE_LEN],
+    name: String,
+    seen: Option<Instant>,
+}
+
+#[derive(Clone)]
+struct RemotePresence {
+    gen: u64,
+    origin: String,
+    source: String,
+    hops: u8,
+    state: u8,
+    code: [u8; p::CODE_LEN],
+    friends: HashSet<[u8; p::FRIEND_LEN]>,
+    removed: HashSet<[u8; p::FRIEND_LEN]>,
+    name: String,
+    seen: Instant,
+}
+
+#[derive(Default)]
+struct PresenceStore {
+    online: HashMap<[u8; p::FRIEND_LEN], LocalPresence>,
+    listed_by: HashMap<[u8; p::FRIEND_LEN], HashMap<[u8; p::FRIEND_LEN], Instant>>,
+    remote: HashMap<[u8; p::FRIEND_LEN], RemotePresence>,
+}
+
+struct PresenceSub {
+    ext: bool,
+    depth: u8,
+    requester: String,
+    source_tag: String,
+    tx: mpsc::UnboundedSender<p::PresenceUpdate>,
 }
 
 pub struct Server {
@@ -98,6 +168,12 @@ pub struct Server {
     pairs: Mutex<HashMap<u32, Arc<Pair>>>,
     bridges: Mutex<HashMap<u32, Arc<Bridge>>>,
     bridge_by_remote: Mutex<HashMap<(u32, u64), u32>>,
+    punches: Mutex<HashMap<(u32, u64), Arc<Punch>>>,
+    presence: Mutex<PresenceStore>,
+    presence_subs: Mutex<HashMap<u64, PresenceSub>>,
+    presence_gen: AtomicU64,
+    next_sub: AtomicU64,
+    presence_running: Mutex<HashSet<String>>,
     udp: Arc<UdpSocket>,
     fed: RwLock<crate::federation::Fed>,
     addr: SocketAddr,
@@ -130,6 +206,12 @@ impl Server {
             pairs: Mutex::new(HashMap::new()),
             bridges: Mutex::new(HashMap::new()),
             bridge_by_remote: Mutex::new(HashMap::new()),
+            punches: Mutex::new(HashMap::new()),
+            presence: Mutex::new(PresenceStore::default()),
+            presence_subs: Mutex::new(HashMap::new()),
+            presence_gen: AtomicU64::new(0),
+            next_sub: AtomicU64::new(0),
+            presence_running: Mutex::new(HashSet::new()),
             udp: Arc::clone(&udp),
             fed: RwLock::new(fed),
             addr: local,
@@ -144,12 +226,19 @@ impl Server {
         tokio::spawn(async move { s.control_loop(control).await });
         let s = Arc::clone(&server);
         tokio::spawn(async move { s.gossip_loop().await });
+        let s = Arc::clone(&server);
+        tokio::spawn(async move { s.presence_loop().await });
         Ok(server)
     }
 
     pub fn addr(&self) -> SocketAddr { self.addr }
 
     pub fn control_addr(&self) -> SocketAddr { self.control_addr }
+
+    /// Add a federation peer while running (the seed-server / test path).
+    pub async fn add_peer(&self, peer: crate::federation::Peer) {
+        self.fed.write().await.peers.push(peer);
+    }
 
     pub fn identity(&self) -> &Identity {
         &self.identity
@@ -208,13 +297,17 @@ impl Server {
                 if v4 && body.len() >= 8 + p::CODE_LEN && body[8..8 + p::CODE_LEN].iter().any(|b| *b != 0) {
                     code = Some(&body[8..8 + p::CODE_LEN]);
                 }
-                self.join(stream, header.link_proto, header.room, u64::from_le_bytes(body[..8].try_into().unwrap()), code, false).await
+                self.join(stream, header.link_proto, header.room, u64::from_le_bytes(body[..8].try_into().unwrap()), code, false, -1).await
             }
             p::T_FIND => {
                 if !v4 || body.len() < p::CODE_LEN { return Ok(()); }
                 let mut code = [0u8; p::CODE_LEN];
                 code.copy_from_slice(&body[..p::CODE_LEN]);
                 self.find(&mut stream, header.link_proto, code).await
+            }
+            p::T_PRESENCE => {
+                if !v4 { return Ok(()); }
+                self.presence(stream, body).await
             }
             _ => Ok(()),
         }
@@ -253,64 +346,223 @@ impl Server {
             let Ok((tcp, _)) = listener.accept().await else { continue };
             let s = Arc::clone(&self);
             tokio::spawn(async move {
-                let fed = s.fed.read().await;
-                let Ok(mut tls) = fed.tls_acceptor.accept(tcp).await else { return };
-                drop(fed);
-                if crate::federation::server_handshake(&mut tls, &s.identity, &s.cfg.allow, &s.cfg.federation_name, &s.cfg.advertise).await.is_err() {
-                    return;
-                }
+                let acceptor = { s.fed.read().await.tls_acceptor.clone() };
+                let Ok(mut tls) = acceptor.accept(tcp).await else { return };
+                let Ok(peer_id) = crate::federation::server_handshake(&mut tls, &s.identity, &s.cfg.allow, &s.cfg.federation_name, &s.cfg.advertise).await else { return };
+                let peer_idx = s.peer_index_by_id(&peer_id).await;
                 let (t, payload) = match read_frame_async_generic(&mut tls).await { Ok(v) => v, Err(_) => return };
-                let ads: Vec<HubAd> = if t == p::T_FED_LIST && payload.len() >= 16 {
-                    let mut room = [0u8; 16];
-                    room.copy_from_slice(&payload[..16]);
-                    s.hubs.read().await.values().filter(|h| h.room == room).take(p::FED_HUBS_MAX)
-                        .map(|h| HubAd::sign(&s.identity, room, h.id, h.link_proto, h.code, h.info, 0)).collect()
-                } else if t == p::T_FED_FIND && payload.len() >= p::CODE_LEN {
-                    let mut code = [0u8; p::CODE_LEN];
-                    code.copy_from_slice(&payload[..p::CODE_LEN]);
-                    let id = s.codes.lock().await.get(&code).copied();
-                    let hubs = s.hubs.read().await;
-                    id.and_then(|id| hubs.get(&id).map(|h| vec![HubAd::sign(&s.identity, h.room, h.id, h.link_proto, h.code, h.info, 0)])).unwrap_or_default()
-                } else if t == p::T_FED_PEERS3 {
-                    let fed = s.fed.read().await;
-                    let peers: Vec<p::PeerAd> = fed.peers.iter().map(|p| p::PeerAd {
-                        id: p.id.clone(), game_addr: p.addr.clone(),
-                        control_addr: crate::federation::Fed::control_addr(p),
-                        name: p.name.clone(), issued_at: p::now_unix(),
-                    }).collect();
-                    let payload = p::encode_peer_list(&peers);
-                    let signed = p::sign_peer_list(&s.identity, &payload);
-                    let _ = write_frame_generic(&mut tls, &p::frame(p::T_FED_PEERS3_SIG, &[&signed])).await;
-                    return;
-                } else { return; };
-                let _ = write_frame_generic(&mut tls, &p::frame(p::T_FED_HUBS3, &[&p::encode_hubs3(&ads)])).await;
+                match t {
+                    p::T_FED_LIST if payload.len() >= 16 => {
+                        let mut room = [0u8; 16];
+                        room.copy_from_slice(&payload[..16]);
+                        let ads = s.local_ads(room).await;
+                        let _ = write_frame_generic(&mut tls, &p::frame(p::T_FED_HUBS3, &[&p::encode_hubs3(&ads)])).await;
+                    }
+                    p::T_FED_FIND if payload.len() >= p::CODE_LEN => {
+                        let mut code = [0u8; p::CODE_LEN];
+                        code.copy_from_slice(&payload[..p::CODE_LEN]);
+                        let ads = s.local_code_ads(code).await;
+                        let _ = write_frame_generic(&mut tls, &p::frame(p::T_FED_HUBS3, &[&p::encode_hubs3(&ads)])).await;
+                    }
+                    p::T_FED_LIST_EXT if payload.len() >= 20 => {
+                        let mut room = [0u8; 16];
+                        room.copy_from_slice(&payload[..16]);
+                        let depth = payload[18];
+                        let path = parse_path(&payload, 19);
+                        let ads = s.list_ext_hubs(room, depth, path).await;
+                        let _ = write_frame_generic(&mut tls, &p::frame(p::T_FED_HUBS_EXT3, &[&p::encode_hubs3(&ads)])).await;
+                    }
+                    p::T_FED_FIND_EXT if payload.len() >= 10 => {
+                        let mut code = [0u8; p::CODE_LEN];
+                        code.copy_from_slice(&payload[..p::CODE_LEN]);
+                        let depth = payload[8];
+                        let path = parse_path(&payload, 9);
+                        let ads = s.find_ext_hubs(code, depth, path).await;
+                        let _ = write_frame_generic(&mut tls, &p::frame(p::T_FED_HUBS_EXT3, &[&p::encode_hubs3(&ads)])).await;
+                    }
+                    p::T_FED_PEERS3 => {
+                        let peers = {
+                            let fed = s.fed.read().await;
+                            fed.peers.iter().map(|p| p::PeerAd {
+                                id: p.id.clone(), game_addr: p.addr.clone(),
+                                control_addr: crate::federation::Fed::control_addr(p),
+                                name: p.name.clone(), issued_at: p::now_unix(),
+                            }).collect::<Vec<_>>()
+                        };
+                        let payload = p::encode_peer_list(&peers);
+                        let signed = p::sign_peer_list(&s.identity, &payload);
+                        let _ = write_frame_generic(&mut tls, &p::frame(p::T_FED_PEERS3_SIG, &[&signed])).await;
+                    }
+                    p::T_FED_PUNCH_ASK | p::T_FED_PUNCH_ASK_EXT => {
+                        if payload.len() < 12 {
+                            let _ = send_error_generic(&mut tls, p::ERR_BAD_REQ).await;
+                            return;
+                        }
+                        let key = (u32::from_le_bytes(payload[..4].try_into().unwrap()), u64::from_le_bytes(payload[4..12].try_into().unwrap()));
+                        let ext = t == p::T_FED_PUNCH_ASK_EXT && payload.len() >= 14;
+                        let (hops, back) = if ext { (payload[12], payload[13]) } else { (0, 0) };
+                        s.serve_punch_ask(&mut tls, peer_idx, key, ext, hops, back).await;
+                    }
+                    p::T_FED_PUNCH_ADDR | p::T_FED_PUNCH_ADDR_EXT => {
+                        if payload.len() < 26 {
+                            let _ = send_error_generic(&mut tls, p::ERR_BAD_REQ).await;
+                            return;
+                        }
+                        let key = (u32::from_le_bytes(payload[..4].try_into().unwrap()), u64::from_le_bytes(payload[4..12].try_into().unwrap()));
+                        let Some((addr, dkey)) = crate::federation::parse_punch_addr(&payload) else { return };
+                        let ext = t == p::T_FED_PUNCH_ADDR_EXT && payload.len() >= 28;
+                        let (hops, back) = if ext { (payload[26], payload[27]) } else { (0, 0) };
+                        s.serve_punch_addr(&mut tls, peer_idx, key, addr, dkey, ext, hops, back).await;
+                    }
+                    p::T_FED_PRESENCE_EXT => {
+                        if payload.len() < 2 || !s.cfg.federation_presence {
+                            let _ = send_error_generic(&mut tls, p::ERR_BAD_REQ).await;
+                            return;
+                        }
+                        let depth = payload[0];
+                        let rl = payload[1] as usize;
+                        if payload.len() < 2 + rl { return; }
+                        let requester = String::from_utf8_lossy(&payload[2..2 + rl]).into_owned();
+                        let gen = s.presence_gen.fetch_add(1, Ordering::Relaxed) + 1;
+                        if write_frame_generic(&mut tls, &p::frame(p::T_FED_OK, &[])).await.is_err() { return; }
+                        s.presence_session(tls, gen, true, depth, requester, peer_id.clone(), peer_idx).await;
+                    }
+                    _ => {}
+                }
             });
         }
+    }
+
+    async fn peer_index_by_id(&self, id: &str) -> i32 {
+        let fed = self.fed.read().await;
+        fed.peers.iter().position(|p| p.id == id).map(|i| i as i32).unwrap_or(-1)
+    }
+
+    async fn local_ads(&self, room: [u8; 16]) -> Vec<HubAd> {
+        self.hubs.read().await.values().filter(|h| h.room == room).take(p::FED_HUBS_MAX)
+            .map(|h| HubAd::sign(&self.identity, room, h.id, h.link_proto, h.code, h.info, 0)).collect()
+    }
+
+    async fn local_code_ads(&self, code: [u8; p::CODE_LEN]) -> Vec<HubAd> {
+        let id = self.codes.lock().await.get(&code).copied();
+        let hubs = self.hubs.read().await;
+        id.and_then(|id| hubs.get(&id).map(|h| vec![HubAd::sign(&self.identity, h.room, h.id, h.link_proto, h.code, h.info, 0)])).unwrap_or_default()
+    }
+
+    fn list_ext_hubs(&self, room: [u8; 16], depth: u8, path: Vec<String>) -> Pin<Box<dyn Future<Output = Vec<HubAd>> + Send + '_>> {
+        Box::pin(async move {
+            let mut out = self.local_ads(room).await;
+            let max = self.cfg.transitive;
+            if depth == 0 || max == 0 || path.iter().any(|x| x == &self.identity.id) { return out; }
+            let depth = depth.min(max);
+            let mut seen: HashSet<(String, u64)> = out.iter().map(|a| (a.origin.clone(), a.hub_id)).collect();
+            let mut next_path = path.clone();
+            next_path.push(self.identity.id.clone());
+            let n = self.fed.read().await.peers.len();
+            for idx in 0..n {
+                let peer_id = { self.fed.read().await.peers.get(idx).map(|p| p.id.clone()) };
+                if let Some(id) = &peer_id {
+                    if path.iter().any(|x| x == id) { continue; }
+                }
+                let res = {
+                    let fed = self.fed.read().await;
+                    crate::federation::query_hubs_ext(&fed, &self.identity, idx, room, depth - 1, &next_path).await
+                };
+                let Ok(ads) = res else { continue };
+                for mut ad in ads {
+                    ad.hops = ad.hops.saturating_add(1);
+                    if ad.hops > max { continue; }
+                    if !ad.verify() { continue; }
+                    if !seen.insert((ad.origin.clone(), ad.hub_id)) { continue; }
+                    self.ingest_ad(idx, room, ad.clone()).await;
+                    out.push(ad);
+                    if out.len() >= p::FED_HUBS_MAX { return out; }
+                }
+            }
+            out
+        })
+    }
+
+    fn find_ext_hubs(&self, code: [u8; p::CODE_LEN], depth: u8, path: Vec<String>) -> Pin<Box<dyn Future<Output = Vec<HubAd>> + Send + '_>> {
+        Box::pin(async move {
+            let mut out = self.local_code_ads(code).await;
+            let max = self.cfg.transitive;
+            if depth == 0 || max == 0 || path.iter().any(|x| x == &self.identity.id) { return out; }
+            let depth = depth.min(max);
+            let mut seen: HashSet<(String, u64)> = out.iter().map(|a| (a.origin.clone(), a.hub_id)).collect();
+            let mut next_path = path.clone();
+            next_path.push(self.identity.id.clone());
+            let n = self.fed.read().await.peers.len();
+            for idx in 0..n {
+                let peer_id = { self.fed.read().await.peers.get(idx).map(|p| p.id.clone()) };
+                if let Some(id) = &peer_id {
+                    if path.iter().any(|x| x == id) { continue; }
+                }
+                let res = {
+                    let fed = self.fed.read().await;
+                    crate::federation::query_code_ext(&fed, &self.identity, idx, code, depth - 1, &next_path).await
+                };
+                let Ok(ads) = res else { continue };
+                for mut ad in ads {
+                    ad.hops = ad.hops.saturating_add(1);
+                    if ad.hops > max { continue; }
+                    if !ad.verify() { continue; }
+                    if !seen.insert((ad.origin.clone(), ad.hub_id)) { continue; }
+                    self.ingest_ad(idx, [0u8; 16], ad.clone()).await;
+                    out.push(ad);
+                    if out.len() >= p::FED_HUBS_MAX { return out; }
+                }
+            }
+            out
+        })
+    }
+
+    async fn ingest_ad(&self, peer: usize, room: [u8; 16], ad: HubAd) {
+        let avoid: Vec<u64> = self.hubs.read().await.keys().copied().collect();
+        let mut fed = self.fed.write().await;
+        let alias = fed.alias_for(&ad.origin, ad.hub_id, &avoid);
+        if let Some(old) = fed.remote.get_mut(&alias) {
+            if old.ad.hops < ad.hops { old.seen = Instant::now(); return; }
+        }
+        fed.remote.insert(alias, crate::federation::RemoteAd { alias, peer, ad, room, seen: Instant::now() });
     }
 
     async fn refresh(&self, room: [u8; 16]) {
         let n = self.fed.read().await.peers.len();
         let mut all = Vec::new();
+        let depth = self.cfg.transitive;
         for idx in 0..n {
             let res = {
                 let fed = self.fed.read().await;
-                crate::federation::query_hubs(&fed, &self.identity, idx, room).await
+                if depth > 0 {
+                    crate::federation::query_hubs_ext(&fed, &self.identity, idx, room, depth, &[self.identity.id.clone()]).await
+                } else {
+                    crate::federation::query_hubs(&fed, &self.identity, idx, room).await
+                }
             };
             match res {
                 Ok(ads) => all.push((idx, ads)),
                 Err(e) => eprintln!("[fed] list {} failed: {e}", idx),
             }
         }
-        let mut f = self.fed.write().await;
         let avoid: Vec<u64> = self.hubs.read().await.keys().copied().collect();
+        let mut f = self.fed.write().await;
         for (idx, ads) in all {
             for ad in ads {
-                if !ad.verify() {
-                    continue;
-                }
+                if !ad.verify() { continue; }
+                let mut ad = ad;
+                if depth > 0 && ad.hops > depth { continue; }
+                if ad.origin == self.identity.id { continue; }
                 let aid = f.alias_for(&ad.origin, ad.hub_id, &avoid);
+                if let Some(old) = f.remote.get_mut(&aid) {
+                    if old.ad.hops < ad.hops {
+                        old.seen = Instant::now();
+                        continue;
+                    }
+                }
+                ad.hops = ad.hops;
                 f.remote.insert(aid, crate::federation::RemoteAd {
-                    alias: aid, peer: idx, ad: ad.clone(), room, seen: Instant::now(),
+                    alias: aid, peer: idx, ad, room, seen: Instant::now(),
                 });
             }
         }
@@ -350,20 +602,30 @@ impl Server {
         drop(hubs);
         if entries.is_empty() {
             let n = self.fed.read().await.peers.len();
+            let depth = self.cfg.transitive;
             for idx in 0..n {
-                let res = { let fed = self.fed.read().await; crate::federation::query_code(&fed, &self.identity, idx, code).await };
+                let res = {
+                    let fed = self.fed.read().await;
+                    if depth > 0 {
+                        crate::federation::query_code_ext(&fed, &self.identity, idx, code, depth, &[self.identity.id.clone()]).await
+                    } else {
+                        crate::federation::query_code(&fed, &self.identity, idx, code).await
+                    }
+                };
                 if let Ok(ads) = res {
-                    if let Some(ad) = ads.into_iter().next() {
-                        if ad.verify() {
-                            let avoid: Vec<u64> = self.hubs.read().await.keys().copied().collect();
-                            let mut fed = self.fed.write().await;
-                            let alias = fed.alias_for(&ad.origin, ad.hub_id, &avoid);
-                            fed.remote.insert(alias, crate::federation::RemoteAd { alias, peer: idx, ad: ad.clone(), room: [0u8; 16], seen: Instant::now() });
-                            entries.push((alias, ad.info, ad.link_proto, ad.code));
-                            break;
-                        }
+                    for mut ad in ads {
+                        if !ad.verify() { continue; }
+                        if depth > 0 && ad.hops > depth { continue; }
+                        let avoid: Vec<u64> = self.hubs.read().await.keys().copied().collect();
+                        let alias = { let mut fed = self.fed.write().await; fed.alias_for(&ad.origin, ad.hub_id, &avoid) };
+                        let mut fed = self.fed.write().await;
+                        ad.hops = ad.hops;
+                        fed.remote.insert(alias, crate::federation::RemoteAd { alias, peer: idx, ad: ad.clone(), room: [0u8; 16], seen: Instant::now() });
+                        entries.push((alias, ad.info, ad.link_proto, ad.code));
+                        break;
                     }
                 }
+                if !entries.is_empty() { break; }
             }
         }
         write_hubs(stream, link_proto, &entries).await
@@ -448,25 +710,77 @@ impl Server {
 
     async fn federation_game(self: Arc<Self>, mut stream: TcpStream, hello: Vec<u8>) -> std::io::Result<()> {
         let allow = self.cfg.allow.clone();
-        if crate::federation::server_auth(&mut stream, &self.identity, &allow, &hello, &self.cfg.federation_name, &self.cfg.advertise).await.is_err() {
+        let Ok(peer_id) = crate::federation::server_auth(&mut stream, &self.identity, &allow, &hello, &self.cfg.federation_name, &self.cfg.advertise).await else {
             return Ok(());
-        }
+        };
+        let peer_idx = self.peer_index_by_id(&peer_id).await;
         let Ok((t, payload)) = read_frame_async_generic(&mut stream).await else { return Ok(()) };
-        if t != p::T_FED_JOIN || payload.len() < 27 { return Ok(()); }
-        let mut room = [0u8; 16];
-        room.copy_from_slice(&payload[..16]);
-        let link_proto = u16::from_le_bytes([payload[16], payload[17]]);
-        let hub = u64::from_le_bytes(payload[18..26].try_into().unwrap());
-        let has = payload[26] != 0;
-        let code = if has && payload.len() >= 27 + p::CODE_LEN {
-            Some(payload[27..27 + p::CODE_LEN].to_vec())
-        } else { None };
-        self.join(stream, link_proto, room, hub, code.as_deref(), true).await
+        if t == p::T_FED_JOIN {
+            if payload.len() < 27 { return Ok(()); }
+            let mut room = [0u8; 16];
+            room.copy_from_slice(&payload[..16]);
+            let link_proto = u16::from_le_bytes([payload[16], payload[17]]);
+            let hub = u64::from_le_bytes(payload[18..26].try_into().unwrap());
+            let has = payload[26] != 0;
+            let code = if has && payload.len() >= 27 + p::CODE_LEN { Some(payload[27..27 + p::CODE_LEN].to_vec()) } else { None };
+            return self.join(stream, link_proto, room, hub, code.as_deref(), true, peer_idx).await;
+        }
+        if t == p::T_FED_JOIN_EXT {
+            if payload.len() < 20 + 8 + 1 + p::CODE_LEN { return Ok(()); }
+            let mut room = [0u8; 16];
+            room.copy_from_slice(&payload[..16]);
+            let link_proto = u16::from_le_bytes([payload[16], payload[17]]);
+            let hops = payload[18];
+            let olen = payload[19] as usize;
+            let mut at = 20usize;
+            if at + olen + 8 + 1 + p::CODE_LEN > payload.len() { return Ok(()); }
+            let origin = String::from_utf8_lossy(&payload[at..at + olen]).into_owned();
+            at += olen;
+            let hub = u64::from_le_bytes(payload[at..at + 8].try_into().unwrap());
+            at += 8;
+            let has = payload[at] != 0; at += 1;
+            let code = if has && at + p::CODE_LEN <= payload.len() { Some(payload[at..at + p::CODE_LEN].to_vec()) } else { None };
+            if origin == self.identity.id {
+                return self.join(stream, link_proto, room, hub, code.as_deref(), true, peer_idx).await;
+            }
+            if hops == 0 || hops > self.cfg.transitive {
+                let mut s = stream; send_error(&mut s, p::ERR_NOT_FOUND).await?; return Ok(());
+            }
+            let mut remote = { self.fed.read().await.remote.values().find(|r| r.ad.origin == origin && r.ad.hub_id == hub).cloned() };
+            if remote.is_none() && self.cfg.transitive > 0 {
+                self.list_ext_hubs(room, self.cfg.transitive, vec![self.identity.id.clone()]).await;
+                remote = { self.fed.read().await.remote.values().find(|r| r.ad.origin == origin && r.ad.hub_id == hub).cloned() };
+                if remote.is_none() && code.is_some() {
+                    let mut c8 = [0u8; p::CODE_LEN];
+                    c8.copy_from_slice(code.as_ref().unwrap());
+                    self.find_ext_hubs(c8, self.cfg.transitive, vec![self.identity.id.clone()]).await;
+                    remote = { self.fed.read().await.remote.values().find(|r| r.ad.origin == origin && r.ad.hub_id == hub).cloned() };
+                }
+            }
+            let Some(remote) = remote else { let mut s = stream; send_error(&mut s, p::ERR_NOT_FOUND).await?; return Ok(()); };
+            return self.federation_join(stream, remote, room, link_proto, code.as_deref(), true, peer_idx, Some(hops - 1)).await;
+        }
+        Ok(())
     }
 
-    async fn federation_join(self: Arc<Self>, mut player: TcpStream, remote: crate::federation::RemoteAd, room: [u8; 16], link_proto: u16, _code: Option<&[u8]>) -> std::io::Result<()> {
+    async fn federation_join(
+        self: Arc<Self>,
+        mut player: TcpStream,
+        remote: crate::federation::RemoteAd,
+        room: [u8; 16],
+        link_proto: u16,
+        code: Option<&[u8]>,
+        fed_player: bool,
+        src_peer: i32,
+        budget: Option<u8>,
+    ) -> std::io::Result<()> {
         let peer = { self.fed.read().await.peers.get(remote.peer).cloned() };
         let Some(peer) = peer else { send_error(&mut player, p::ERR_NOT_FOUND).await?; return Ok(()); };
+        let invited = code.map(|c| p::code_ok(c) && remote.ad.code.iter().any(|b| *b != 0) && c == &remote.ad.code[..]).unwrap_or(false);
+        if !invited && remote.ad.room != room {
+            send_error(&mut player, p::ERR_NOT_FOUND).await?;
+            return Ok(());
+        }
         let mut stream = match TcpStream::connect(&peer.addr).await {
             Ok(s) => s,
             Err(_) => { send_error(&mut player, p::ERR_NO_ANSWER).await?; return Ok(()); }
@@ -475,13 +789,27 @@ impl Server {
             send_error(&mut player, p::ERR_NO_ANSWER).await?;
             return Ok(());
         }
+        let mut code8 = [0u8; p::CODE_LEN];
+        let has = if let Some(c) = code { if p::code_ok(c) { code8.copy_from_slice(&c[..p::CODE_LEN]); 1u8 } else { 0 } } else { 0 };
+        let hops = budget.unwrap_or(remote.ad.hops) as u8;
         let mut req = Vec::new();
         req.extend_from_slice(&room);
         req.extend_from_slice(&link_proto.to_le_bytes());
-        req.extend_from_slice(&remote.ad.hub_id.to_le_bytes());
-        req.push(0);
-        req.extend_from_slice(&[0u8; p::CODE_LEN]);
-        write_frame_generic(&mut stream, &p::frame(p::T_FED_JOIN, &[&req])).await?;
+        if remote.ad.hops > 0 || budget.is_some() {
+            req.push(hops);
+            let ob = remote.ad.origin.as_bytes();
+            req.push(ob.len().min(255) as u8);
+            req.extend_from_slice(&ob[..ob.len().min(255)]);
+            req.extend_from_slice(&remote.ad.hub_id.to_le_bytes());
+            req.push(has);
+            req.extend_from_slice(&code8);
+            write_frame_generic(&mut stream, &p::frame(p::T_FED_JOIN_EXT, &[&req])).await?;
+        } else {
+            req.extend_from_slice(&remote.ad.hub_id.to_le_bytes());
+            req.push(has);
+            req.extend_from_slice(&code8);
+            write_frame_generic(&mut stream, &p::frame(p::T_FED_JOIN, &[&req])).await?;
+        }
         let (t, payload) = read_frame_async_generic(&mut stream).await?;
         if t == p::T_ERROR {
             let code = payload.get(..4).map(|b| u32::from_le_bytes(b.try_into().unwrap())).unwrap_or(p::ERR_NOT_FOUND);
@@ -494,17 +822,20 @@ impl Server {
         }
         let remote_pair = u32::from_le_bytes(payload[..4].try_into().unwrap());
         let remote_secret = u64::from_le_bytes(payload[4..12].try_into().unwrap());
-        let local_pair = loop { let x = self.rand64() as u32; if x != 0 && !self.pairs.lock().await.contains_key(&x) && !self.bridges.lock().await.contains_key(&x) { break x; } };
+        let local_pair = loop {
+            if remote_pair != 0 && !self.pairs.lock().await.contains_key(&remote_pair) && !self.bridges.lock().await.contains_key(&remote_pair) {
+                break remote_pair;
+            }
+            let x = self.rand64() as u32;
+            if x != 0 && !self.pairs.lock().await.contains_key(&x) && !self.bridges.lock().await.contains_key(&x) { break x; }
+        };
         let local_secret = self.rand64() | 1;
-        self.pairs.lock().await.insert(local_pair, Arc::new(Pair { state: Mutex::new(PairState {
-            secrets: [0, local_secret], dkey: self.rand64() | 1, addrs: [None, None],
-            direct: [false, false], hub: remote.ad.hub_id, fed_player: false, started: Instant::now(),
-        }) }));
         let peer_udp = match tokio::net::lookup_host(&peer.addr).await.ok().and_then(|mut it| it.next()) {
             Some(a) => a,
             None => { send_error(&mut player, p::ERR_NOT_FOUND).await?; return Ok(()); }
         };
-        let bridge = Arc::new(Bridge { local: local_pair, local_secret, remote: remote_pair, remote_secret, peer_udp, player: Mutex::new(None) });
+        let local_peer = if fed_player { src_peer } else { -1 };
+        let bridge = Arc::new(Bridge { local: local_pair, local_secret, remote: remote_pair, remote_secret, peer_udp, peer: remote.peer as i32, local_peer, player_is_peer: fed_player, hops: remote.ad.hops, player: Mutex::new(None) });
         self.bridges.lock().await.insert(local_pair, Arc::clone(&bridge));
         self.bridge_by_remote.lock().await.insert((remote_pair, remote_secret), local_pair);
         write_frame_async(&mut player, &p::frame(p::T_SPLICED, &[&local_pair.to_le_bytes(), &local_secret.to_le_bytes()])).await?;
@@ -519,12 +850,12 @@ impl Server {
         Ok(())
     }
 
-    async fn join(self: Arc<Self>, mut player: TcpStream, link_proto: u16, room: [u8; 16], id: u64, code: Option<&[u8]>, fed_player: bool) -> std::io::Result<()> {
+    async fn join(self: Arc<Self>, mut player: TcpStream, link_proto: u16, room: [u8; 16], id: u64, code: Option<&[u8]>, fed_player: bool, src_peer: i32) -> std::io::Result<()> {
         let local = self.hubs.read().await.contains_key(&id);
         if !local {
             let remote = { self.fed.read().await.remote.get(&id).cloned() };
             if let Some(remote) = remote {
-                return self.federation_join(player, remote, room, link_proto, code).await;
+                return self.federation_join(player, remote, room, link_proto, code, fed_player, src_peer, None).await;
             }
             send_error(&mut player, p::ERR_NOT_FOUND).await?;
             return Ok(());
@@ -563,6 +894,7 @@ impl Server {
             direct: [false, false],
             hub: id,
             fed_player,
+            peer: src_peer,
             started: Instant::now(),
         }) }));
         let mut host = host;
@@ -583,6 +915,643 @@ impl Server {
         Ok(())
     }
 
+    // ---- PRESENCE / friends -------------------------------------------------
+
+    async fn presence(&self, mut stream: TcpStream, body: &[u8]) -> std::io::Result<()> {
+        const FIXED: usize = 32 + 1 + p::CODE_LEN + 1;
+        if body.len() < FIXED { return send_error(&mut stream, p::ERR_BAD_REQ).await; }
+        let n = body[FIXED - 1] as usize;
+        let end = FIXED + n * p::FRIEND_LEN;
+        if body.len() < end { return send_error(&mut stream, p::ERR_BAD_REQ).await; }
+        let id = p::friend_id(&body[..32]);
+        let state = body[32];
+        let mut code = [0u8; p::CODE_LEN];
+        code.copy_from_slice(&body[33..33 + p::CODE_LEN]);
+        if !p::code_ok(&code) { code = [0u8; p::CODE_LEN]; }
+        let mut name = String::new();
+        let mut removed: HashSet<[u8; p::FRIEND_LEN]> = HashSet::new();
+        if body.len() > end {
+            let nl = body[end] as usize;
+            if body.len() >= end + 1 + nl {
+                name = p::clean_name(&body[end + 1..end + 1 + nl]);
+                let at = end + 1 + nl;
+                if body.len() > at {
+                    let m = (body[at] as usize).min((body.len() - at - 1) / p::FRIEND_LEN).min(p::FRIEND_MAX);
+                    for i in 0..m {
+                        let mut f = [0u8; p::FRIEND_LEN];
+                        f.copy_from_slice(&body[at + 1 + i * p::FRIEND_LEN..at + 1 + (i + 1) * p::FRIEND_LEN]);
+                        removed.insert(f);
+                    }
+                }
+            }
+        }
+        let mut friends = HashSet::new();
+        for i in 0..n.min(p::FRIEND_MAX) {
+            let mut f = [0u8; p::FRIEND_LEN];
+            f.copy_from_slice(&body[FIXED + i * p::FRIEND_LEN..FIXED + (i + 1) * p::FRIEND_LEN]);
+            if f != id { friends.insert(f); }
+        }
+        let now = Instant::now();
+        let ttl = Duration::from_secs(p::PRESENCE_TTL_SECS);
+        let mut count = 0usize;
+        let mut out: Vec<u8> = Vec::new();
+        let mut tail: Vec<u8> = Vec::new();
+        {
+            let mut store = self.presence.lock().await;
+            if !store.online.contains_key(&id) && store.online.len() >= self.cfg.max_presence {
+                Self::prune_presence_locked(&mut store, ttl, self.identity.id.as_str());
+                if store.online.len() >= self.cfg.max_presence {
+                    drop(store);
+                    return send_error(&mut stream, p::ERR_BUSY).await;
+                }
+            }
+            if let Some(old) = store.online.get(&id).cloned() {
+                Self::unlist_locked(&mut store, &id, &old.friends, &friends);
+            }
+            for f in &friends {
+                store.listed_by.entry(*f).or_default().entry(id).or_insert(now);
+            }
+            store.online.insert(id, LocalPresence {
+                friends: friends.clone(), removed: removed.clone(), state, code, name: name.clone(), seen: Some(now),
+            });
+            let mut gone: Vec<[u8; p::FRIEND_LEN]> = Vec::new();
+            let mut answered = HashSet::new();
+            for f in &friends {
+                let Some(o) = store.online.get(f) else { continue };
+                if o.seen.map(|s| now.duration_since(s) > ttl).unwrap_or(true) { continue; }
+                answered.insert(*f);
+                if o.removed.contains(&id) { gone.push(*f); continue; }
+                if !o.friends.contains(&id) { continue; }
+                out.extend_from_slice(f);
+                out.push(o.state);
+                out.extend_from_slice(&o.code);
+                count += 1;
+            }
+            for f in &friends {
+                if answered.contains(f) { continue; }
+                let Some(r) = store.remote.get(f) else { continue };
+                if r.hops > self.cfg.transitive || now.duration_since(r.seen) > ttl { continue; }
+                if r.removed.contains(&id) { gone.push(*f); continue; }
+                if !r.friends.contains(&id) { continue; }
+                out.extend_from_slice(f);
+                out.push(r.state);
+                out.extend_from_slice(&r.code);
+                count += 1;
+            }
+            let mut reqs: Vec<([u8; p::FRIEND_LEN], String, Instant)> = Vec::new();
+            let mut req_ids = HashSet::new();
+            if let Some(list) = store.listed_by.get(&id) {
+                for (rid, since) in list {
+                    if friends.contains(rid) { continue; }
+                    let Some(o) = store.online.get(rid) else { continue };
+                    if o.seen.map(|s| now.duration_since(s) > ttl).unwrap_or(true) { continue; }
+                    req_ids.insert(*rid);
+                    reqs.push((*rid, o.name.clone(), *since));
+                }
+            }
+            for (rid, r) in &store.remote {
+                if rid == &id || friends.contains(rid) || req_ids.contains(rid) || store.online.contains_key(rid) { continue; }
+                if r.hops > self.cfg.transitive || now.duration_since(r.seen) > ttl { continue; }
+                if r.removed.contains(&id) || !r.friends.contains(&id) { continue; }
+                reqs.push((*rid, r.name.clone(), r.seen));
+            }
+            drop(store);
+            reqs.sort_by(|a, b| b.2.cmp(&a.2));
+            reqs.truncate(16);
+            tail.push(reqs.len() as u8);
+            for (rid, rname, _) in &reqs {
+                tail.extend_from_slice(rid);
+                let nb = rname.as_bytes();
+                let nb = &nb[..nb.len().min(255)];
+                tail.push(nb.len() as u8);
+                tail.extend_from_slice(nb);
+            }
+            if !gone.is_empty() {
+                tail.push(gone.len() as u8);
+                for f in &gone { tail.extend_from_slice(f); }
+            }
+            count = count.min(255);
+        }
+        self.broadcast_presence(p::PresenceUpdate {
+            id, state, code, friends: friends.into_iter().collect(), removed: removed.into_iter().collect(),
+            name, origin: self.identity.id.clone(), hops: 0, gone: false,
+        }, false).await;
+        write_frame_async(&mut stream, &p::frame(p::T_FRIENDS, &[&[count as u8], &out, &tail])).await
+    }
+
+    fn unlist_locked(store: &mut PresenceStore, who: &[u8; p::FRIEND_LEN], old: &HashSet<[u8; p::FRIEND_LEN]>, keep: &HashSet<[u8; p::FRIEND_LEN]>) {
+        for f in old {
+            if keep.contains(f) { continue; }
+            if let Some(m) = store.listed_by.get_mut(f) {
+                m.remove(who);
+                if m.is_empty() { store.listed_by.remove(f); }
+            }
+        }
+    }
+
+    fn prune_presence_locked(store: &mut PresenceStore, ttl: Duration, self_id: &str) -> Vec<p::PresenceUpdate> {
+        let now = Instant::now();
+        let expired: Vec<[u8; p::FRIEND_LEN]> = store.online.iter()
+            .filter(|(_, p)| p.seen.map(|s| now.duration_since(s) > ttl).unwrap_or(true))
+            .map(|(id, _)| *id).collect();
+        let mut gone = Vec::new();
+        for id in expired {
+            if let Some(p) = store.online.remove(&id) {
+                let keep = HashSet::new();
+                Self::unlist_locked(store, &id, &p.friends, &keep);
+                gone.push(p::PresenceUpdate { id, origin: self_id.to_string(), hops: 0, gone: true, ..Default::default() });
+            }
+        }
+        let expired: Vec<[u8; p::FRIEND_LEN]> = store.remote.iter()
+            .filter(|(_, r)| now.duration_since(r.seen) > ttl).map(|(id, _)| *id).collect();
+        for id in expired {
+            if let Some(r) = store.remote.remove(&id) {
+                gone.push(p::PresenceUpdate { id, origin: r.origin, hops: r.hops, gone: true, ..Default::default() });
+            }
+        }
+        gone
+    }
+
+    async fn broadcast_presence(&self, update: p::PresenceUpdate, tombstones_only: bool) {
+        let subs = self.presence_subs.lock().await;
+        for sub in subs.values() {
+            if tombstones_only && !sub.ext { continue; }
+            let _ = sub.tx.send(update.clone());
+        }
+    }
+
+    async fn forward_remote(&self, update: &p::PresenceUpdate, source: &str) {
+        if update.origin.is_empty() || update.origin == self.identity.id { return; }
+        let max = self.cfg.transitive;
+        if max == 0 { return; }
+        let subs = self.presence_subs.lock().await;
+        for sub in subs.values() {
+            if !sub.ext || sub.requester == update.origin || sub.requester == source
+                || sub.source_tag == source || sub.source_tag == update.origin { continue; }
+            let hops = update.hops.saturating_add(1);
+            if hops > sub.depth || hops > max { continue; }
+            let mut out = update.clone();
+            out.hops = hops;
+            let _ = sub.tx.send(out);
+        }
+    }
+
+    async fn presence_loop(self: Arc<Self>) {
+        loop {
+            if !self.cfg.federation_presence { return; }
+            {
+                let mut store = self.presence.lock().await;
+                let ttl = Duration::from_secs(p::PRESENCE_TTL_SECS);
+                let gone = Self::prune_presence_locked(&mut store, ttl, self.identity.id.as_str());
+                drop(store);
+                for u in gone { self.forward_remote(&u, "").await; self.broadcast_presence(u, true).await; }
+            }
+            let peers = self.fed.read().await.peers.len();
+            for idx in 0..peers {
+                let id = { self.fed.read().await.peers.get(idx).map(|p| p.id.clone()) };
+                let Some(id) = id else { continue };
+                let mut running = self.presence_running.lock().await;
+                if running.insert(id.clone()) {
+                    let s = Arc::clone(&self);
+                    tokio::spawn(async move { s.presence_link(idx).await; });
+                }
+            }
+            tokio::time::sleep(Duration::from_secs(5)).await;
+        }
+    }
+
+    async fn presence_link(self: Arc<Self>, idx: usize) {
+        loop {
+            let this = Arc::clone(&self);
+            if !this.cfg.federation_presence { return; }
+            let (peer_id, depth) = {
+                let fed = this.fed.read().await;
+                match fed.peers.get(idx) { Some(p) => (p.id.clone(), this.cfg.transitive), None => return }
+            };
+            if let Ok((mut tls, _)) = {
+                let fed = this.fed.read().await;
+                crate::federation::control_connect(&fed, &this.identity, idx).await
+            } {
+                let mut payload = Vec::new();
+                payload.push(depth);
+                let id = this.identity.id.as_bytes();
+                payload.push(id.len().min(255) as u8);
+                payload.extend_from_slice(&id[..id.len().min(255)]);
+                if write_frame_generic(&mut tls, &p::frame(p::T_FED_PRESENCE_EXT, &[&payload])).await.is_ok() {
+                    if let Ok((t, _)) = read_frame_async_generic(&mut tls).await {
+                        if t == p::T_FED_OK {
+                            let gen = this.presence_gen.fetch_add(1, Ordering::Relaxed) + 1;
+                            let me = this.identity.id.clone();
+                            this.presence_session(tls, gen, true, depth, me, peer_id, idx as i32).await;
+                        }
+                    }
+                }
+            }
+            tokio::time::sleep(Duration::from_secs(10)).await;
+        }
+    }
+
+    async fn presence_session<S>(self: Arc<Self>, stream: S, gen: u64, ext: bool, depth: u8, requester: String, peer_tag: String, _peer_idx: i32)
+    where S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Send + Unpin + 'static {
+        let (mut reader, mut writer) = tokio::io::split(stream);
+        let (tx, mut rx) = mpsc::unbounded_channel::<p::PresenceUpdate>();
+        let sub_id = self.next_sub.fetch_add(1, Ordering::Relaxed) + 1;
+        let max = self.cfg.transitive;
+        let mut snapshot: Vec<p::PresenceUpdate> = Vec::new();
+        let mut local_ids = HashSet::new();
+        {
+            let store = self.presence.lock().await;
+            for (id, p) in &store.online {
+                local_ids.insert(*id);
+                snapshot.push(p::PresenceUpdate {
+                    id: *id, state: p.state, code: p.code,
+                    friends: p.friends.iter().copied().collect(), removed: p.removed.iter().copied().collect(),
+                    name: p.name.clone(), origin: self.identity.id.clone(), hops: 0, gone: false,
+                });
+            }
+        }
+        if ext && max > 0 {
+            let store = self.presence.lock().await;
+            let maxd = depth.min(max);
+            for (id, r) in &store.remote {
+                if local_ids.contains(id) || r.origin == requester || r.origin == self.identity.id
+                    || r.source == requester || r.source == peer_tag { continue; }
+                let hops = r.hops.saturating_add(1);
+                if hops > maxd { continue; }
+                snapshot.push(p::PresenceUpdate {
+                    id: *id, state: r.state, code: r.code,
+                    friends: r.friends.iter().copied().collect(), removed: r.removed.iter().copied().collect(),
+                    name: r.name.clone(), origin: r.origin.clone(), hops, gone: false,
+                });
+            }
+        }
+        self.presence_subs.lock().await.insert(sub_id, PresenceSub {
+            ext, depth, requester: requester.clone(), source_tag: peer_tag.clone(), tx,
+        });
+        let wt = tokio::spawn(async move {
+            let mut at = 0usize;
+            while at < snapshot.len() {
+                let end = (at + 128).min(snapshot.len());
+                if write_frame_generic(&mut writer, &p::frame(p::T_FED_PRESENCE_UPDATE_EXT, &[&p::encode_presence_updates(&snapshot[at..end], true)])).await.is_err() { return; }
+                at = end;
+            }
+            if write_frame_generic(&mut writer, &p::frame(p::T_FED_PRESENCE_UPDATE_EXT, &[&p::encode_presence_updates(&[], true)])).await.is_err() { return; }
+            loop {
+                tokio::select! {
+                    _ = tokio::time::sleep(Duration::from_secs(20)) => {
+                        if write_frame_generic(&mut writer, &p::frame(p::T_FED_PRESENCE_UPDATE_EXT, &[&p::encode_presence_updates(&[], true)])).await.is_err() { return; }
+                    }
+                    item = rx.recv() => {
+                        let Some(first) = item else { return };
+                        let mut batch = vec![first];
+                        while batch.len() < 128 { match rx.try_recv() { Ok(v) => batch.push(v), Err(_) => break } }
+                        if write_frame_generic(&mut writer, &p::frame(p::T_FED_PRESENCE_UPDATE_EXT, &[&p::encode_presence_updates(&batch, true)])).await.is_err() { return; }
+                    }
+                }
+            }
+        });
+        loop {
+            let frame = tokio::time::timeout(Duration::from_secs(120), read_frame_async_generic(&mut reader)).await;
+            let Ok(Ok((t, payload))) = frame else { break };
+            let base = t == p::T_FED_PRESENCE_UPDATE;
+            if !base && t != p::T_FED_PRESENCE_UPDATE_EXT { break; }
+            let updates = p::parse_presence_updates(&payload, !base);
+            for mut u in updates {
+                if base || u.origin.is_empty() { u.origin = peer_tag.clone(); u.hops = 0; }
+                if u.origin == self.identity.id || u.hops > max { continue; }
+                let mut forward = Vec::new();
+                {
+                    let mut store = self.presence.lock().await;
+                    if u.gone {
+                        if let Some(old) = store.remote.get(&u.id) {
+                            if old.origin == u.origin && old.hops >= u.hops {
+                                let old = old.clone();
+                                store.remote.remove(&u.id);
+                                forward.push((p::PresenceUpdate { id: u.id, origin: old.origin, hops: old.hops, gone: true, ..Default::default() }, old.source));
+                            }
+                        }
+                        drop(store);
+                        for (f, src) in forward { self.forward_remote(&f, &src).await; self.broadcast_presence(f, true).await; }
+                        continue;
+                    }
+                    if store.remote.len() >= self.cfg.max_presence && !store.remote.contains_key(&u.id) { continue; }
+                    if let Some(old) = store.remote.get_mut(&u.id) {
+                        if u.hops > old.hops { old.seen = Instant::now(); continue; }
+                    }
+                    store.remote.insert(u.id, RemotePresence {
+                        gen, origin: u.origin.clone(), source: peer_tag.clone(), hops: u.hops,
+                        state: u.state, code: u.code, friends: u.friends.iter().copied().collect(),
+                        removed: u.removed.iter().copied().collect(), name: u.name.clone(), seen: Instant::now(),
+                    });
+                }
+                self.forward_remote(&u, &peer_tag).await;
+            }
+        }
+        wt.abort();
+        self.presence_subs.lock().await.remove(&sub_id);
+        let mut gone = Vec::new();
+        {
+            let mut store = self.presence.lock().await;
+            let ids: Vec<[u8; p::FRIEND_LEN]> = store.remote.iter().filter(|(_, r)| r.gen == gen).map(|(id, _)| *id).collect();
+            for id in ids {
+                if let Some(r) = store.remote.remove(&id) {
+                    gone.push((p::PresenceUpdate { id, origin: r.origin, hops: r.hops, gone: true, ..Default::default() }, r.source));
+                }
+            }
+        }
+        for (u, src) in gone { self.forward_remote(&u, &src).await; self.broadcast_presence(u, true).await; }
+    }
+
+    // ---- federated direct UDP (hole punching) -----------------------------
+
+    fn punch_ttl(&self) -> u8 {
+        if self.cfg.transitive > 0 { self.cfg.transitive + 1 } else { 1 }
+    }
+
+    async fn punch_state(&self, key: (u32, u64)) -> Arc<Punch> {
+        let mut punches = self.punches.lock().await;
+        punches.entry(key).or_insert_with(|| Arc::new(Punch { state: Mutex::new(PunchState {
+            peer: -1, local_pair: 0, local_secret: 0, local_addr: None, remote_addr: None,
+            local_asked: false, remote_asked: false, sent_addr: None, hops: 0, dkey: 0,
+        }) })).clone()
+    }
+
+    /// Resolve a bridge key to either a local game (answer MHGP) or the next hop of a chain.
+    async fn punch_resolve(&self, key: (u32, u64)) -> Option<(bool, u32, u64, Option<SocketAddr>, i32, (u32, u64), u8)> {
+        if let Some(local) = self.bridge_by_remote.lock().await.get(&key).copied() {
+            if let Some(b) = self.bridges.lock().await.get(&local).cloned() {
+                if b.player_is_peer {
+                    if b.local_peer >= 0 {
+                        return Some((false, 0, 0, None, b.local_peer, (b.local, b.local_secret), b.hops));
+                    }
+                } else {
+                    return Some((true, b.local, b.local_secret, *b.player.lock().await, b.peer, (0, 0), b.hops));
+                }
+            }
+        }
+        if let Some(b) = self.bridges.lock().await.get(&key.0).cloned() {
+            if b.local_secret == key.1 {
+                if b.player_is_peer {
+                    if b.peer >= 0 {
+                        return Some((false, 0, 0, None, b.peer, (b.remote, b.remote_secret), b.hops));
+                    }
+                } else {
+                    return Some((true, b.local, b.local_secret, *b.player.lock().await, b.peer, (0, 0), b.hops));
+                }
+            }
+        }
+        if let Some(p) = self.pairs.lock().await.get(&key.0).cloned() {
+            let st = p.state.lock().await;
+            if st.fed_player && st.secrets[1] == key.1 {
+                return Some((true, key.0, st.secrets[0], st.addrs[0], st.peer, (0, 0), 0));
+            }
+        }
+        None
+    }
+
+    async fn start_local_punch(self: &Arc<Self>, key: (u32, u64), local_pair: u32, local_secret: u64, local_addr: SocketAddr, hops: u8, peer: i32) {
+        if local_pair != key.0 || !matches!(local_addr.ip(), std::net::IpAddr::V4(_)) { return; }
+        let punch = self.punch_state(key).await;
+        let (remote, dkey, ext, need_addr, need_ask, peer_idx);
+        {
+            let mut st = punch.state.lock().await;
+            st.local_asked = true;
+            st.local_pair = local_pair;
+            st.local_secret = local_secret;
+            st.local_addr = Some(local_addr);
+            st.hops = hops;
+            if st.peer < 0 { st.peer = peer; }
+            if peer >= 0 { st.peer = peer; }
+            if st.dkey == 0 && hops == 0 { st.dkey = p::punch_dkey(key.0, key.1); }
+            remote = st.remote_addr;
+            dkey = st.dkey;
+            ext = hops > 0;
+            need_addr = st.remote_asked && st.sent_addr != Some(local_addr) && (!ext || dkey != 0);
+            need_ask = !st.remote_asked;
+            peer_idx = st.peer;
+        }
+        if need_addr {
+            let s = Arc::clone(&self);
+            tokio::spawn(async move { s.send_punch_addr(peer_idx, key, local_addr, dkey, ext, hops, hops).await; });
+        }
+        if let Some(remote) = remote {
+            self.send_direct_answer(local_pair, local_secret, local_addr, remote, dkey).await;
+        }
+        if need_ask {
+            let s = Arc::clone(&self);
+            tokio::spawn(async move { s.send_punch_ask(peer_idx, key, ext, hops, hops).await; });
+        }
+    }
+
+    async fn punch_connect(&self, peer: i32) -> Option<tokio_rustls::client::TlsStream<TcpStream>> {
+        if peer < 0 { return None; }
+        let fed = self.fed.read().await;
+        let (_tls, _pk) = crate::federation::control_connect(&fed, &self.identity, peer as usize).await.ok()?;
+        Some(_tls)
+    }
+
+    async fn send_punch_ask(self: &Arc<Self>, peer: i32, key: (u32, u64), ext: bool, hops: u8, back: u8) {
+        let Some(mut s) = self.punch_connect(peer).await else { return };
+        let mut payload = Vec::new();
+        payload.extend_from_slice(&key.0.to_le_bytes());
+        payload.extend_from_slice(&key.1.to_le_bytes());
+        let typ = if ext { payload.push(hops); payload.push(back); p::T_FED_PUNCH_ASK_EXT } else { p::T_FED_PUNCH_ASK };
+        if write_frame_generic(&mut s, &p::frame(typ, &[&payload])).await.is_err() { return; }
+        let Ok((t, reply)) = read_frame_async_generic(&mut s).await else { return };
+        if t == p::T_FED_PUNCH_ADDR || t == p::T_FED_PUNCH_ADDR_EXT {
+            self.punch_addr_received(peer, key, &reply, t == p::T_FED_PUNCH_ADDR_EXT).await;
+        }
+    }
+
+    async fn send_punch_addr(&self, peer: i32, key: (u32, u64), addr: SocketAddr, dkey: u64, ext: bool, hops: u8, back: u8) {
+        let Some(ip) = ipv4(&addr) else { return };
+        let Some(mut s) = self.punch_connect(peer).await else { return };
+        let mut payload = Vec::new();
+        payload.extend_from_slice(&key.0.to_le_bytes());
+        payload.extend_from_slice(&key.1.to_le_bytes());
+        payload.extend_from_slice(&ip.octets());
+        payload.extend_from_slice(&addr.port().to_be_bytes());
+        payload.extend_from_slice(&dkey.to_le_bytes());
+        let typ = if ext { payload.push(hops); payload.push(back); p::T_FED_PUNCH_ADDR_EXT } else { p::T_FED_PUNCH_ADDR };
+        if write_frame_generic(&mut s, &p::frame(typ, &[&payload])).await.is_err() { return; }
+        let Ok((t, _)) = read_frame_async_generic(&mut s).await else { return };
+        if t != p::T_ERROR {
+            let punch = self.punch_state(key).await;
+            punch.state.lock().await.sent_addr = Some(addr);
+        }
+    }
+
+    async fn serve_punch_ask<S>(self: &Arc<Self>, s: &mut S, peer_idx: i32, key: (u32, u64), ext: bool, hops: u8, back: u8)
+    where S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin {
+        let Some(hit) = self.punch_resolve(key).await else {
+            let _ = send_error_generic(s, p::ERR_NOT_FOUND).await;
+            return;
+        };
+        if !hit.0 {
+            if peer_idx < 0 { let _ = write_frame_generic(s, &p::frame(p::T_FED_OK, &[])).await; return; }
+            let (mut ext, mut hops, back) = (ext, hops, back);
+            if !ext { ext = true; hops = self.punch_ttl(); }
+            if hops > 0 {
+                let s2 = Arc::clone(&self);
+                let (from_key, next_peer, next_key) = (key, hit.4, hit.5);
+                let back2 = back.max(self.punch_ttl());
+                tokio::spawn(async move { s2.forward_punch_ask(peer_idx, from_key, next_peer, next_key, hops - 1, back2).await; });
+            }
+            let _ = write_frame_generic(s, &p::frame(p::T_FED_OK, &[])).await;
+            return;
+        }
+        let punch = self.punch_state(key).await;
+        let (answer, addr, dkey, hops_out);
+        {
+            let mut st = punch.state.lock().await;
+            st.remote_asked = true;
+            st.hops = hit.6;
+            if st.peer < 0 { st.peer = peer_idx; }
+            answer = st.local_asked && st.local_addr.is_some() && (st.dkey != 0 || !ext);
+            if answer {
+                if st.dkey == 0 { st.dkey = p::punch_dkey(key.0, key.1); }
+                st.sent_addr = st.local_addr;
+                addr = st.local_addr;
+                dkey = st.dkey;
+                hops_out = back;
+            } else { addr = None; dkey = 0; hops_out = 0; }
+        }
+        if answer {
+            if let Some(addr) = addr {
+                write_punch_addr(s, key, addr, dkey, ext, hops_out, hops_out).await;
+                return;
+            }
+        }
+        let _ = write_frame_generic(s, &p::frame(p::T_FED_OK, &[])).await;
+    }
+
+    async fn serve_punch_addr<S>(self: &Arc<Self>, s: &mut S, peer_idx: i32, key: (u32, u64), addr: SocketAddr, dkey: u64, ext: bool, hops: u8, back: u8)
+    where S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin {
+        let Some(hit) = self.punch_resolve(key).await else {
+            let _ = send_error_generic(s, p::ERR_NOT_FOUND).await;
+            return;
+        };
+        if !hit.0 {
+            if peer_idx < 0 { let _ = write_frame_generic(s, &p::frame(p::T_FED_OK, &[])).await; return; }
+            let (mut ext, mut hops) = (ext, hops);
+            if !ext { ext = true; hops = self.punch_ttl(); }
+            if hops > 0 {
+                let s2 = Arc::clone(&self);
+                let next_peer = hit.4;
+                let next_key = hit.5;
+                tokio::spawn(async move { s2.forward_punch_addr(next_peer, next_key, addr, dkey, hops - 1, back).await; });
+            }
+            let _ = write_frame_generic(s, &p::frame(p::T_FED_OK, &[])).await;
+            return;
+        }
+        let incoming_dkey = dkey;
+        let punch = self.punch_state(key).await;
+        let (answer, local, dkey, need_addr, hops_out);
+        {
+            let mut st = punch.state.lock().await;
+            st.remote_asked = true;
+            st.remote_addr = Some(addr);
+            st.hops = hit.6;
+            if st.peer < 0 { st.peer = peer_idx; }
+            if incoming_dkey != 0 { st.dkey = incoming_dkey; }
+            if st.dkey == 0 { st.dkey = p::punch_dkey(key.0, key.1); }
+            answer = st.local_asked && st.local_addr.is_some();
+            local = st.local_addr;
+            dkey = st.dkey;
+            need_addr = st.local_asked && st.local_addr.is_some() && st.sent_addr != st.local_addr;
+            hops_out = back;
+        }
+        if answer {
+            if let Some(local) = local {
+                self.send_direct_answer(hit.1, hit.2, local, addr, dkey).await;
+            }
+        }
+        if need_addr {
+            if let Some(local) = local {
+                self.send_punch_addr(peer_idx, key, local, dkey, ext, hops_out, hops_out).await;
+            }
+        }
+        let _ = write_frame_generic(s, &p::frame(p::T_FED_OK, &[])).await;
+    }
+
+    async fn punch_addr_received(self: &Arc<Self>, peer: i32, key: (u32, u64), payload: &[u8], ext: bool) {
+        let Some((addr, dkey)) = crate::federation::parse_punch_addr(payload) else { return };
+        let Some(hit) = self.punch_resolve(key).await else { return };
+        if !hit.0 { return; }
+        let incoming_dkey = dkey;
+        let punch = self.punch_state(key).await;
+        let (answer, local, dkey, need_addr, hops);
+        {
+            let mut st = punch.state.lock().await;
+            st.remote_asked = true;
+            st.remote_addr = Some(addr);
+            st.hops = hit.6;
+            if st.peer < 0 { st.peer = peer; }
+            if incoming_dkey != 0 { st.dkey = incoming_dkey; }
+            if st.dkey == 0 && !ext { st.dkey = p::punch_dkey(key.0, key.1); }
+            answer = st.local_asked && st.local_addr.is_some();
+            local = st.local_addr;
+            dkey = st.dkey;
+            need_addr = st.local_asked && st.local_addr.is_some() && st.sent_addr != st.local_addr && (!ext || st.dkey != 0);
+            hops = st.hops;
+        }
+        if answer {
+            if let Some(local) = local {
+                self.send_direct_answer(hit.1, hit.2, local, addr, dkey).await;
+            }
+        }
+        if need_addr {
+            let s = Arc::clone(&self);
+            tokio::spawn(async move {
+                if let Some(local) = local { s.send_punch_addr(peer, key, local, dkey, ext, hops, hops).await; }
+            });
+        }
+    }
+
+    async fn forward_punch_ask(&self, from_peer: i32, from_key: (u32, u64), to_peer: i32, to_key: (u32, u64), hops: u8, back: u8) {
+        if to_peer < 0 { return; }
+        let Some(mut s) = self.punch_connect(to_peer).await else { return };
+        let mut payload = Vec::new();
+        payload.extend_from_slice(&to_key.0.to_le_bytes());
+        payload.extend_from_slice(&to_key.1.to_le_bytes());
+        payload.push(hops); payload.push(back);
+        if write_frame_generic(&mut s, &p::frame(p::T_FED_PUNCH_ASK_EXT, &[&payload])).await.is_err() { return; }
+        let Ok((t, reply)) = read_frame_async_generic(&mut s).await else { return };
+        if t == p::T_FED_PUNCH_ADDR || t == p::T_FED_PUNCH_ADDR_EXT {
+            if let Some((addr, dkey)) = crate::federation::parse_punch_addr(&reply) {
+                self.send_punch_addr(from_peer, from_key, addr, dkey, true, back, back).await;
+            }
+        }
+    }
+
+    async fn forward_punch_addr(&self, to_peer: i32, to_key: (u32, u64), addr: SocketAddr, dkey: u64, hops: u8, back: u8) {
+        if to_peer < 0 { return; }
+        let Some(ip) = ipv4(&addr) else { return };
+        let Some(mut s) = self.punch_connect(to_peer).await else { return };
+        let mut payload = Vec::new();
+        payload.extend_from_slice(&to_key.0.to_le_bytes());
+        payload.extend_from_slice(&to_key.1.to_le_bytes());
+        payload.extend_from_slice(&ip.octets());
+        payload.extend_from_slice(&addr.port().to_be_bytes());
+        payload.extend_from_slice(&dkey.to_le_bytes());
+        payload.push(hops); payload.push(back);
+        if write_frame_generic(&mut s, &p::frame(p::T_FED_PUNCH_ADDR_EXT, &[&payload])).await.is_err() { return; }
+        let _ = read_frame_async_generic(&mut s).await;
+    }
+
+    async fn send_direct_answer(&self, local_pair: u32, local_secret: u64, local_addr: SocketAddr, remote: SocketAddr, dkey: u64) {
+        let Some(ip) = ipv4(&remote) else { return };
+        let mut a = Vec::new();
+        a.extend_from_slice(p::PEER_ANSWER);
+        a.extend_from_slice(&local_pair.to_le_bytes());
+        a.extend_from_slice(&local_secret.to_le_bytes());
+        a.extend_from_slice(&ip.octets());
+        a.extend_from_slice(&remote.port().to_be_bytes());
+        a.extend_from_slice(&[0, 0]);
+        a.extend_from_slice(&dkey.to_le_bytes());
+        let _ = self.udp.send_to(&a, local_addr).await;
+    }
+
     async fn udp_loop(self: Arc<Self>) {
         let mut buf = vec![0u8; 9000];
         loop {
@@ -590,31 +1559,53 @@ impl Server {
             if n < p::UDP_HEADER || &buf[..4] != p::UDP_MAGIC { continue; }
             let id = u32::from_le_bytes(buf[4..8].try_into().unwrap());
             let secret = u64::from_le_bytes(buf[8..16].try_into().unwrap());
-            let bridge = self.bridges.lock().await.get(&id).cloned();
+            let (bridge, from_peer) = {
+                let b = self.bridges.lock().await.get(&id).cloned();
+                match b {
+                    Some(b) if b.local_secret == secret => (Some(b), false),
+                    _ => {
+                        let local = self.bridge_by_remote.lock().await.get(&(id, secret)).copied();
+                        let b = match local { Some(l) => self.bridges.lock().await.get(&l).cloned(), None => None };
+                        (b, true)
+                    }
+                }
+            };
             if let Some(b) = bridge {
-                if b.local_secret == secret {
+                if from_peer {
                     if n > p::UDP_HEADER {
-                        *b.player.lock().await = Some(from);
-                        let mut out = Vec::new();
+                        if let Some(to) = *b.player.lock().await {
+                            if b.player_is_peer {
+                                let mut out = Vec::with_capacity(n);
+                                out.extend_from_slice(p::UDP_MAGIC);
+                                out.extend_from_slice(&b.local.to_le_bytes());
+                                out.extend_from_slice(&b.local_secret.to_le_bytes());
+                                out.extend_from_slice(&buf[p::UDP_HEADER..n]);
+                                let _ = self.udp.send_to(&out, to).await;
+                            } else {
+                                let _ = self.udp.send_to(&buf[p::UDP_HEADER..n], to).await;
+                            }
+                        }
+                    }
+                } else {
+                    *b.player.lock().await = Some(from);
+                    let query = n == p::PEER_QUERY_SIZE && &buf[p::UDP_HEADER..p::UDP_HEADER + 4] == p::PEER_QUERY;
+                    if query {
+                        let s = Arc::clone(&self);
+                        let key = (b.remote, b.remote_secret);
+                        let (lp, ls, hops, peer) = (b.local, b.local_secret, b.hops, b.peer);
+                        tokio::spawn(async move { s.start_local_punch(key, lp, ls, from, hops, peer).await; });
+                        continue;
+                    }
+                    if n > p::UDP_HEADER {
+                        let mut out = Vec::with_capacity(n);
                         out.extend_from_slice(p::UDP_MAGIC);
                         out.extend_from_slice(&b.remote.to_le_bytes());
                         out.extend_from_slice(&b.remote_secret.to_le_bytes());
                         out.extend_from_slice(&buf[p::UDP_HEADER..n]);
                         let _ = self.udp.send_to(&out, b.peer_udp).await;
                     }
-                    continue;
                 }
-            }
-            let local = self.bridge_by_remote.lock().await.get(&(id, secret)).copied();
-            if let Some(local) = local {
-                if let Some(b) = self.bridges.lock().await.get(&local).cloned() {
-                    if n > p::UDP_HEADER {
-                        if let Some(to) = *b.player.lock().await {
-                            let _ = self.udp.send_to(&buf[p::UDP_HEADER..n], to).await;
-                        }
-                    }
-                    continue;
-                }
+                continue;
             }
             let pair = self.pairs.lock().await.get(&id).cloned();
             let Some(pair) = pair else { continue };
@@ -622,19 +1613,33 @@ impl Server {
             let side = if st.secrets[0] == secret { 0 } else if st.secrets[1] == secret { 1 } else { continue };
             st.addrs[side] = Some(from);
             let query = n == p::PEER_QUERY_SIZE && &buf[p::UDP_HEADER..p::UDP_HEADER + 4] == p::PEER_QUERY;
+            if query && st.fed_player {
+                if side == 0 {
+                    if let Some(host_addr) = st.addrs[0] {
+                        let s = Arc::clone(&self);
+                        let key = (id, st.secrets[1]);
+                        let (lp, ls, peer) = (id, st.secrets[0], st.peer);
+                        drop(st);
+                        tokio::spawn(async move { s.start_local_punch(key, lp, ls, host_addr, 0, peer).await; });
+                    }
+                }
+                continue;
+            }
             if query {
                 st.direct[side] = true;
                 if st.direct[0] && st.direct[1] {
                     if let Some(to) = st.addrs[1 - side] {
-                        let mut a = Vec::new();
-                        a.extend_from_slice(p::PEER_ANSWER);
-                        a.extend_from_slice(&id.to_le_bytes());
-                        a.extend_from_slice(&secret.to_le_bytes());
-                        a.extend_from_slice(&to.ip().to_string().parse::<std::net::Ipv4Addr>().unwrap().octets());
-                        a.extend_from_slice(&to.port().to_be_bytes());
-                        a.extend_from_slice(&[0, 0]);
-                        a.extend_from_slice(&st.dkey.to_le_bytes());
-                        let _ = self.udp.send_to(&a, from).await;
+                        if let std::net::IpAddr::V4(ip) = to.ip() {
+                            let mut a = Vec::new();
+                            a.extend_from_slice(p::PEER_ANSWER);
+                            a.extend_from_slice(&id.to_le_bytes());
+                            a.extend_from_slice(&secret.to_le_bytes());
+                            a.extend_from_slice(&ip.octets());
+                            a.extend_from_slice(&to.port().to_be_bytes());
+                            a.extend_from_slice(&[0, 0]);
+                            a.extend_from_slice(&st.dkey.to_le_bytes());
+                            let _ = self.udp.send_to(&a, from).await;
+                        }
                     }
                 }
                 continue;
@@ -726,4 +1731,43 @@ where S: tokio::io::AsyncRead + Unpin {
 async fn write_frame_generic<S>(s: &mut S, d: &[u8]) -> std::io::Result<()>
 where S: tokio::io::AsyncWrite + Unpin {
     use tokio::io::AsyncWriteExt; s.write_all(d).await
+}
+
+async fn send_error_generic<S>(s: &mut S, code: u32) -> std::io::Result<()>
+where S: tokio::io::AsyncWrite + Unpin {
+    write_frame_generic(s, &p::frame(p::T_ERROR, &[&code.to_le_bytes()])).await
+}
+
+async fn write_punch_addr<S>(s: &mut S, key: (u32, u64), addr: SocketAddr, dkey: u64, ext: bool, hops: u8, back: u8)
+where S: tokio::io::AsyncWrite + Unpin {
+    let Some(ip) = ipv4(&addr) else { return };
+    let mut payload = Vec::new();
+    payload.extend_from_slice(&key.0.to_le_bytes());
+    payload.extend_from_slice(&key.1.to_le_bytes());
+    payload.extend_from_slice(&ip.octets());
+    payload.extend_from_slice(&addr.port().to_be_bytes());
+    payload.extend_from_slice(&dkey.to_le_bytes());
+    let typ = if ext {
+        payload.push(hops); payload.push(back);
+        p::T_FED_PUNCH_ADDR_EXT
+    } else { p::T_FED_PUNCH_ADDR };
+    let _ = write_frame_generic(s, &p::frame(typ, &[&payload])).await;
+}
+
+fn ipv4(a: &SocketAddr) -> Option<std::net::Ipv4Addr> {
+    match a.ip() { std::net::IpAddr::V4(ip) => Some(ip), _ => None }
+}
+
+fn parse_path(payload: &[u8], mut at: usize) -> Vec<String> {
+    if at >= payload.len() { return Vec::new(); }
+    let n = payload[at] as usize; at += 1;
+    let mut out = Vec::new();
+    for _ in 0..n {
+        if at >= payload.len() { break; }
+        let l = payload[at] as usize; at += 1;
+        if at + l > payload.len() { break; }
+        out.push(String::from_utf8_lossy(&payload[at..at + l]).into_owned());
+        at += l;
+    }
+    out
 }
