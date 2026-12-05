@@ -30,6 +30,12 @@ __pycache__/
 /third_party/zstd/
 /dist/
 
-# the hub server built in place (server/README.md)
+# the hub servers built in place
 server/mhgurecomp-hubserver
 server/mhgurecomp-hubserver.exe
+server-federated/mhgu-hub-go
+server-federated/mhgu-hub-go.exe
+server-federated/mhgu-hub.identity
+server-federated/mhgu-hub.federation
+mhgu-hub.identity
+mhgu-hub.federation

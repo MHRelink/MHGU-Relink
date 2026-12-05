@@ -1,3 +1,5 @@
+> 规范正文位于 [`../../docs/FEDERATION.md`](../../docs/FEDERATION.md)，本文保留 Rust 实现视角的说明。
+
 # Hub 联邦（MHGF v2）
 
 两台或多台 `mhgu-hub` 可以互相共享集会所：玩家仍然只连自己的服务器，列表里会出现对端服务器的 hub，

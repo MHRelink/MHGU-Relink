@@ -1,0 +1,60 @@
+services:
+  hub-a:
+    build:
+      context: ../..
+      dockerfile: Dockerfile
+    command:
+      - -addr
+      - :39510
+      - -web
+      - :39511
+      - -identity
+      - /data/identity
+      - -federation-state
+      - /data/federation
+      - -federation-token
+      - demo-token
+      - -federation-name
+      - A
+      - -advertise
+      - hub-a:39510
+      - -federate
+      - hub-b:39510,demo-token,B
+    volumes:
+      - hub-a-data:/data
+    ports:
+      - "39510:39510/tcp"
+      - "39510:39510/udp"
+      - "39511:39511/tcp"
+
+  hub-b:
+    build:
+      context: ../..
+      dockerfile: Dockerfile
+    command:
+      - -addr
+      - :39510
+      - -web
+      - :39511
+      - -identity
+      - /data/identity
+      - -federation-state
+      - /data/federation
+      - -federation-token
+      - demo-token
+      - -federation-name
+      - B
+      - -advertise
+      - hub-b:39510
+      - -federate
+      - hub-a:39510,demo-token,A
+    volumes:
+      - hub-b-data:/data
+    ports:
+      - "39520:39510/tcp"
+      - "39520:39510/udp"
+      - "39521:39511/tcp"
+
+volumes:
+  hub-a-data:
+  hub-b-data:

@@ -744,6 +744,7 @@ como botones), y ahí las capturas de pantalla salen negras.
 | `docs/` | `STATUS.md`: progreso, notas de diseño, hallazgos de ingeniería inversa, opciones de depuración |
 | `android/` | la app de Android: manifiesto, actividades Java y la compilación del APK (`apk.mk`) |
 | `server/` | el servidor de salas (LDN) para el multijugador en línea, ver [server/README.md](server/README.md) |
+| `server-federated/` | el mismo servidor de salas con federación (MHGF v2), ver [server-federated/README.md](server-federated/README.md) y [docs/FEDERATION.md](docs/FEDERATION.md) |
 | `tests/` | pruebas que solo usan el host (ajustes, menú de ajustes, traducciones) y no necesitan archivos del juego |
 | `third_party/` | código fuente fijado de las bibliotecas incluidas (SDL3, shaderc, FFmpeg, ImGui, FSR) |
 | `extras/` | `cheats/`: archivos de trucos que los jugadores pueden copiar a su carpeta `cheats`; `pipelines.list` |

@@ -662,6 +662,7 @@ Mesa의 소프트웨어 드라이버를 사용하세요. WSLg에서는 마우스
 | `docs/` | `STATUS.md`: 진행 상황, 설계 메모, 리버스 엔지니어링 결과, 디버그 옵션 |
 | `android/` | Android 앱: 매니페스트, Java 액티비티, APK 빌드(`apk.mk`) |
 | `server/` | 온라인 멀티플레이용 집회소(LDN) 서버. [server/README.md](server/README.md) 참고 |
+| `server-federated/` | 허브 연합(MHGF v2)을 지원하는 Go 서버. [server-federated/README.md](server-federated/README.md) 및 [docs/FEDERATION.md](docs/FEDERATION.md) 참고 |
 | `tests/` | 게임 파일이 필요 없는 호스트 전용 테스트(설정, 설정 메뉴, 번역) |
 | `third_party/` | 함께 빌드되는 라이브러리의 고정 소스(SDL3, shaderc, FFmpeg, ImGui, FSR) |
 | `extras/` | `cheats/`: 플레이어가 자신의 `cheats` 폴더에 복사할 수 있는 치트 파일, `pipelines.list` |
