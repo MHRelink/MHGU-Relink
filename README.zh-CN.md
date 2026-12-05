@@ -477,6 +477,7 @@ Arch 没有 `vk_mem_alloc.h` 的软件包；MSYS2 的那个（3.4.0）就是 Win
 | `android/` | Android 应用：清单文件、Java Activity 以及 APK 构建（`apk.mk`） |
 | `server/` | 用于在线多人游戏的大厅（LDN）服务器，见 [server/README.md](server/README.md) |
 | `server-federated/` | 带大厅联邦（MHGF v2）的 Go 服务器，见 [server-federated/README.md](server-federated/README.md) 与 [docs/FEDERATION.md](docs/FEDERATION.md) |
+| `docs/FEDERATION-V3.md` | MHGF v3 设计：控制面 TLS、签名广告、默认只允许 v3 |
 | `server-federated-py/` | 带大厅联邦的 Python 服务器，见 [server-federated-py/README.md](server-federated-py/README.md) |
 | `tests/` | 仅在宿主端运行、不需要游戏文件的测试（设置、设置菜单、翻译） |
 | `third_party/` | 编译进程序的库的固定版本源码（SDL3、shaderc、FFmpeg、ImGui、FSR） |

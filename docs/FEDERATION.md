@@ -1,4 +1,8 @@
-# MHGU hub 联邦协议（MHGF v2）
+# MHGU hub 联邦协议（MHGF v2 线格式）
+
+> **v3 设计已定稿：** [FEDERATION-V3.md](FEDERATION-V3.md)。v3 在 v2 基础上加入控制面 TLS、
+> origin 签名广告、默认只允许 v3（v1 删除），并把直连/传递直连/PEERS 自动组网列为必需能力。
+> 本文继续描述当前代码实际使用的 v2 线格式，v2 兼容路径保持不变。
 
 本文是 `server/`（原版 Go 大厅）、`server-federated/`（Go 联邦版）和 `mhgu-hub/`（Rust 联邦版）
 共同遵循的联邦协议规范。只要实现本文件中的线格式，就能与任意一个现有服务端互相加入联邦；

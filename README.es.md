@@ -745,6 +745,7 @@ como botones), y ahí las capturas de pantalla salen negras.
 | `android/` | la app de Android: manifiesto, actividades Java y la compilación del APK (`apk.mk`) |
 | `server/` | el servidor de salas (LDN) para el multijugador en línea, ver [server/README.md](server/README.md) |
 | `server-federated/` | el mismo servidor de salas con federación (MHGF v2), ver [server-federated/README.md](server-federated/README.md) y [docs/FEDERATION.md](docs/FEDERATION.md) |
+| `docs/FEDERATION-V3.md` | diseño MHGF v3: TLS de control, anuncios firmados, solo v3 por defecto |
 | `server-federated-py/` | la implementación Python del mismo servidor con federación, ver [server-federated-py/README.md](server-federated-py/README.md) |
 | `tests/` | pruebas que solo usan el host (ajustes, menú de ajustes, traducciones) y no necesitan archivos del juego |
 | `third_party/` | código fuente fijado de las bibliotecas incluidas (SDL3, shaderc, FFmpeg, ImGui, FSR) |

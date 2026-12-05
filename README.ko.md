@@ -663,6 +663,7 @@ Mesa의 소프트웨어 드라이버를 사용하세요. WSLg에서는 마우스
 | `android/` | Android 앱: 매니페스트, Java 액티비티, APK 빌드(`apk.mk`) |
 | `server/` | 온라인 멀티플레이용 집회소(LDN) 서버. [server/README.md](server/README.md) 참고 |
 | `server-federated/` | 허브 연합(MHGF v2)을 지원하는 Go 서버. [server-federated/README.md](server-federated/README.md) 및 [docs/FEDERATION.md](docs/FEDERATION.md) 참고 |
+| `docs/FEDERATION-V3.md` | MHGF v3 설계: 제어면 TLS, 서명 광고, 기본 v3 전용 |
 | `server-federated-py/` | 허브 연합을 지원하는 Python 서버. [server-federated-py/README.md](server-federated-py/README.md) 참고 |
 | `tests/` | 게임 파일이 필요 없는 호스트 전용 테스트(설정, 설정 메뉴, 번역) |
 | `third_party/` | 함께 빌드되는 라이브러리의 고정 소스(SDL3, shaderc, FFmpeg, ImGui, FSR) |
