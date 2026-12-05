@@ -342,13 +342,14 @@ where
     Ok((peer_id, peer_pk, game_ep, control_ep))
 }
 
-pub async fn client_handshake<S>(stream: &mut S, identity: &Identity, peer_id: &str,
+pub async fn client_handshake<S>(stream: &mut S, identity: &Identity, peer_id: &str, name: &str,
                                  game_endpoint: &str, control_endpoint: &str) -> std::io::Result<[u8;32]>
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
     let a_nonce = nonce();
-    let name = b"rust-hub";
+    let name = name.as_bytes();
+    let name = &name[..name.len().min(255)];
     let mut hello = Vec::new();
     hello.extend_from_slice(p::FED_MAGIC);
     hello.extend_from_slice(&p::FED_VERSION3.to_le_bytes());
@@ -440,7 +441,7 @@ pub async fn control_connect(fed: &Fed, identity: &Identity, idx: usize) -> std:
     let tcp = tokio::time::timeout(Duration::from_secs(3), TcpStream::connect(&addr)).await??;
     let server_name = ServerName::try_from("mhgu-hub").map_err(|_| bad("name"))?.to_owned();
     let mut tls = tokio::time::timeout(Duration::from_secs(3), fed.tls_connector.connect(server_name, tcp)).await??;
-    let pubkey = client_handshake(&mut tls, identity, &peer.id, &fed.game_endpoint, &fed.control_endpoint).await?;
+    let pubkey = client_handshake(&mut tls, identity, &peer.id, &fed.name, &fed.game_endpoint, &fed.control_endpoint).await?;
     fed.set_peer_pub(&peer.id, pubkey);
     Ok((tls, pubkey))
 }

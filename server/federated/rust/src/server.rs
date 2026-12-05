@@ -1262,7 +1262,7 @@ impl Server {
             Err(_) => { send_error(&mut player, p::ERR_NO_ANSWER).await?; return Ok(()); }
         };
         let (game_ep, control_ep) = { let f = self.fed.read().await; (f.game_endpoint.clone(), f.control_endpoint.clone()) };
-        if crate::federation::client_handshake(&mut stream, &self.identity, &peer.id, &game_ep, &control_ep).await.is_err() {
+        if crate::federation::client_handshake(&mut stream, &self.identity, &peer.id, &self.cfg.federation_name, &game_ep, &control_ep).await.is_err() {
             send_error(&mut player, p::ERR_NO_ANSWER).await?;
             return Ok(());
         }
