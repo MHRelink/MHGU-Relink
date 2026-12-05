@@ -277,13 +277,20 @@ impl Server {
         let udp = UdpSocket::bind(("0.0.0.0", port)).await?;
         let udp = Arc::new(udp);
         let local = listener.local_addr()?;
-        let fed = crate::federation::Fed::new(
-            cfg.peers.clone(), cfg.allow.clone(), cfg.auto,
-            cfg.federation_name.clone(), cfg.advertise.clone(), &identity,
-        )?;
         let control_bind = if cfg.control.starts_with(':') { format!("0.0.0.0{}", cfg.control) } else { cfg.control.clone() };
         let control = TcpListener::bind(&control_bind).await?;
         let control_addr = control.local_addr()?;
+        let game_ep = if cfg.advertise.is_empty() { local.to_string() } else { cfg.advertise.clone() };
+        let control_ep = if cfg.advertise.is_empty() {
+            control_addr.to_string()
+        } else {
+            let host = cfg.advertise.rsplit_once(':').map(|x| x.0).unwrap_or(&cfg.advertise);
+            format!("{host}:{}", control_addr.port())
+        };
+        let fed = crate::federation::Fed::new(
+            cfg.peers.clone(), cfg.allow.clone(), cfg.auto,
+            cfg.federation_name.clone(), cfg.advertise.clone(), game_ep, control_ep, &identity,
+        )?;
         // The web UI is optional and never takes the hub down when its port is busy.
         let web_listener = if cfg.web.is_empty() {
             None
@@ -723,6 +730,19 @@ impl Server {
         }
     }
 
+    async fn auto_add_inbound(&self, id: &str, game: &str, control: &str) {
+        if !self.cfg.auto || id.is_empty() || game.is_empty() { return; }
+        let mut fed = self.fed.write().await;
+        if fed.peers.len() >= 64 || fed.peers.iter().any(|p| p.id == id || p.addr == game) { return; }
+        if !fed.allow.iter().any(|a| a == id) { fed.allow.push(id.to_string()); }
+        fed.peers.push(crate::federation::Peer {
+            addr: game.to_string(), id: id.to_string(),
+            name: id.to_string(), control: control.to_string(),
+        });
+        drop(fed);
+        self.save_state().await;
+    }
+
     async fn gossip_loop(self: Arc<Self>) {
         loop {
             let n = self.fed.read().await.peers.len();
@@ -775,7 +795,8 @@ impl Server {
                 let acceptor = { s.fed.read().await.tls_acceptor.clone() };
                 let Ok(mut tls) = acceptor.accept(tcp).await else { return };
                 let allow = s.allow_snapshot().await;
-                let Ok(peer_id) = crate::federation::server_handshake(&mut tls, &s.identity, &allow, &s.cfg.federation_name, &s.cfg.advertise).await else { return };
+                let Ok((peer_id, game_ep, control_ep)) = crate::federation::server_handshake(&mut tls, &s.identity, &allow, &s.cfg.federation_name, &s.cfg.advertise).await else { return };
+                s.auto_add_inbound(&peer_id, &game_ep, &control_ep).await;
                 let peer_idx = s.peer_index_by_id(&peer_id).await;
                 let (t, payload) = match read_frame_async_generic(&mut tls).await { Ok(v) => v, Err(_) => return };
                 match t {
@@ -1159,9 +1180,10 @@ impl Server {
 
     async fn federation_game(self: Arc<Self>, mut stream: TcpStream, hello: Vec<u8>) -> std::io::Result<()> {
         let allow = self.allow_snapshot().await;
-        let Ok(peer_id) = crate::federation::server_auth(&mut stream, &self.identity, &allow, &hello, &self.cfg.federation_name, &self.cfg.advertise).await else {
+        let Ok((peer_id, game_ep, control_ep)) = crate::federation::server_auth(&mut stream, &self.identity, &allow, &hello, &self.cfg.federation_name, &self.cfg.advertise).await else {
             return Ok(());
         };
+        self.auto_add_inbound(&peer_id, &game_ep, &control_ep).await;
         let peer_idx = self.peer_index_by_id(&peer_id).await;
         let Ok((t, payload)) = read_frame_async_generic(&mut stream).await else { return Ok(()) };
         if t == p::T_FED_JOIN {
@@ -1234,7 +1256,8 @@ impl Server {
             Ok(s) => s,
             Err(_) => { send_error(&mut player, p::ERR_NO_ANSWER).await?; return Ok(()); }
         };
-        if crate::federation::client_handshake(&mut stream, &self.identity, &peer.id).await.is_err() {
+        let (game_ep, control_ep) = { let f = self.fed.read().await; (f.game_endpoint.clone(), f.control_endpoint.clone()) };
+        if crate::federation::client_handshake(&mut stream, &self.identity, &peer.id, &game_ep, &control_ep).await.is_err() {
             send_error(&mut player, p::ERR_NO_ANSWER).await?;
             return Ok(());
         }
