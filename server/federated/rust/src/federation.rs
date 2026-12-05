@@ -322,3 +322,12 @@ pub async fn query_hubs(fed: &Fed, identity: &Identity, idx: usize, room: [u8; 1
     }
     Ok(p::parse_hubs3(&payload))
 }
+
+
+pub async fn query_code(fed: &Fed, identity: &Identity, idx: usize, code: [u8; p::CODE_LEN]) -> std::io::Result<Vec<HubAd>> {
+    let mut s = control_connect(fed, identity, idx).await?;
+    write_frame(&mut s, &p::frame(p::T_FED_FIND, &[&code])).await?;
+    let (t, payload) = read_frame(&mut s, p::FED_MAX_FRAME).await?;
+    if t != p::T_FED_HUBS3 { return Err(bad("not signed hubs")); }
+    Ok(p::parse_hubs3(&payload))
+}

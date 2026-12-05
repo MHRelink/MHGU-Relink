@@ -230,15 +230,18 @@ impl Server {
                     return;
                 }
                 let (t, payload) = match read_frame_async_generic(&mut tls).await { Ok(v) => v, Err(_) => return };
-                if t != p::T_FED_LIST || payload.len() < 16 { return; }
-                let mut room = [0u8; 16];
-                room.copy_from_slice(&payload[..16]);
-                let hubs = s.hubs.read().await;
-                let ads: Vec<HubAd> = hubs.values()
-                    .filter(|h| h.room == room)
-                    .take(p::FED_HUBS_MAX)
-                    .map(|h| HubAd::sign(&s.identity, room, h.id, h.link_proto, h.code, h.info, 0))
-                    .collect();
+                let ads: Vec<HubAd> = if t == p::T_FED_LIST && payload.len() >= 16 {
+                    let mut room = [0u8; 16];
+                    room.copy_from_slice(&payload[..16]);
+                    s.hubs.read().await.values().filter(|h| h.room == room).take(p::FED_HUBS_MAX)
+                        .map(|h| HubAd::sign(&s.identity, room, h.id, h.link_proto, h.code, h.info, 0)).collect()
+                } else if t == p::T_FED_FIND && payload.len() >= p::CODE_LEN {
+                    let mut code = [0u8; p::CODE_LEN];
+                    code.copy_from_slice(&payload[..p::CODE_LEN]);
+                    let id = s.codes.lock().await.get(&code).copied();
+                    let hubs = s.hubs.read().await;
+                    id.and_then(|id| hubs.get(&id).map(|h| vec![HubAd::sign(&s.identity, h.room, h.id, h.link_proto, h.code, h.info, 0)])).unwrap_or_default()
+                } else { return; };
                 let _ = write_frame_generic(&mut tls, &p::frame(p::T_FED_HUBS3, &[&p::encode_hubs3(&ads)])).await;
             });
         }
@@ -301,6 +304,25 @@ impl Server {
         if let Some(id) = id {
             if let Some(h) = hubs.get(&id) {
                 entries.push((h.id, h.info, h.link_proto, h.code));
+            }
+        }
+        drop(hubs);
+        if entries.is_empty() {
+            let n = self.fed.read().await.peers.len();
+            for idx in 0..n {
+                let res = { let fed = self.fed.read().await; crate::federation::query_code(&fed, &self.identity, idx, code).await };
+                if let Ok(ads) = res {
+                    if let Some(ad) = ads.into_iter().next() {
+                        if ad.verify() {
+                            let avoid: Vec<u64> = self.hubs.read().await.keys().copied().collect();
+                            let mut fed = self.fed.write().await;
+                            let alias = fed.alias_for(&ad.origin, ad.hub_id, &avoid);
+                            fed.remote.insert(alias, crate::federation::RemoteAd { alias, peer: idx, ad: ad.clone(), room: [0u8; 16], seen: Instant::now() });
+                            entries.push((alias, ad.info, ad.link_proto, ad.code));
+                            break;
+                        }
+                    }
+                }
             }
         }
         write_hubs(stream, link_proto, &entries).await
