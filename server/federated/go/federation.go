@@ -677,7 +677,7 @@ func (s *Server) serveRequests(c net.Conn, ip, peerTag string, version int, cont
 			hops, back = p[26], p[27]
 		}
 		s.servePunchAddr(c, peerTag, bridgeKey{pair, secret}, addr, dkey, ext, hops, back)
-	case tFedPeers:
+	case tFedPeers, tFedPeers3:
 		if len(p) != 0 {
 			sendError(c, errBadReq)
 			return
