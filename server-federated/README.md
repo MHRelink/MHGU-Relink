@@ -6,6 +6,7 @@
 
 - 原版参考实现：`../server/`（不含联邦，保持不动）
 - Rust 联邦实现：`../mhgu-hub/`（同一套 MHGF 线格式）
+- Python 联邦实现：`../server-federated-py/`（同一套 MHGF 线格式）
 - **协议规范**：[`../docs/FEDERATION.md`](../docs/FEDERATION.md)
 - 可运行示例：[`examples/`](examples/)
 

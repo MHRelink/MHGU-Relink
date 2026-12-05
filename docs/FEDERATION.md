@@ -342,22 +342,31 @@ go build -o mhgu-hub-go .
 go run ./examples/peer-probe -peer http://hub-b.example:39511 -list
 ```
 
+Python 版：
+
+```sh
+cd server-federated-py
+pip install -r requirements.txt
+python3 -m mhgu_hub -addr :39510 -web :39511 -identity mhgu-hub.identity \
+  -federation-token secret -federate 'hub-b.example:39510,secret,B'
+```
+
 双方都要配置对方；联邦是双向的。完整的可运行示例见
 [`server-federated/examples`](../server-federated/examples)。
 
 ## 11. 实现对照
 
-| 能力 | 原版 Go `server/` | Go 联邦 `server-federated/` | Rust `mhgu-hub/` |
-|---|---|---|---|
-| 客户端协议 / HUBS4 / 代码 / 好友 | ✅ | ✅（同原版） | ✅ |
-| MHGF v1 token | — | ✅ | ✅ |
-| MHGF v2 Ed25519 | — | ✅ | ✅ |
-| LIST / FIND / JOIN 代理 | — | ✅ | ✅ |
-| UDP 前缀桥 | — | ✅ | ✅ |
-| PRESENCE 同步 / 转发 | — | ✅ | ✅ |
-| 传递广告 / 传递加入 | — | ✅ | ✅ |
-| LAN 候选嗅探 | — | ✅ | ✅ |
-| well-known / 管理页 | — | ✅ | ✅ |
+| 能力 | 原版 Go `server/` | Go 联邦 `server-federated/` | Python 联邦 `server-federated-py/` | Rust `mhgu-hub/` |
+|---|---|---|---|---|
+| 客户端协议 / HUBS4 / 代码 / 好友 | ✅ | ✅（同原版） | ✅ | ✅ |
+| MHGF v1 token | — | ✅ | ✅ | ✅ |
+| MHGF v2 Ed25519 | — | ✅ | ✅ | ✅ |
+| LIST / FIND / JOIN 代理 | — | ✅ | ✅ | ✅ |
+| UDP 前缀桥 | — | ✅ | ✅ | ✅ |
+| PRESENCE 同步 / 转发 | — | ✅ | ✅ | ✅ |
+| 传递广告 / 传递加入 | — | ✅ | ✅ | ✅ |
+| LAN 候选嗅探 | — | ✅ | ✅ | ✅ |
+| well-known / 管理页 | — | ✅ | ✅ | ✅ |
 
-互操作测试覆盖 Go↔Rust 的 v1/v2 双向 LIST、JOIN、TCP 和 UDP（见
-`server-federated/federation_test.go` 与本仓库的 Rust 测试）。
+互操作测试覆盖 Go↔Rust、Go↔Python、Python↔Rust 的 v1/v2 双向 LIST、JOIN、TCP 和 UDP
+（见 `server-federated/federation_test.go`、`server-federated-py/tests/` 与本仓库的 Rust 测试）。

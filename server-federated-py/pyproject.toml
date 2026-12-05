@@ -1,0 +1,18 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "mhgu-hub-py"
+version = "0.1.0"
+description = "MHGU hub server with MHGF federation (Python)"
+readme = "README.md"
+requires-python = ">=3.10"
+license = {text = "MIT"}
+dependencies = ["cryptography>=41"]
+
+[project.scripts]
+mhgu-hub-py = "mhgu_hub.__main__:main"
+
+[tool.setuptools.packages.find]
+include = ["mhgu_hub*"]

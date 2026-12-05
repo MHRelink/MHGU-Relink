@@ -1,0 +1,111 @@
+import asyncio
+import socket
+import struct
+import unittest
+
+from mhgu_hub import protocol as P
+from mhgu_hub.server import Server
+
+from tests.helpers import connect, header, host_hub, info, list_hubs, start
+
+
+class ServerTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.server: Server = await start()
+
+    async def asyncTearDown(self):
+        await self.server.close()
+
+    async def test_list_and_find(self):
+        host, hub_id = await host_hub(self.server, session=7)
+        try:
+            hubs = await list_hubs(self.server)
+            self.assertEqual(len(hubs), 1)
+            self.assertEqual(hubs[0][0], hub_id)
+            self.assertEqual(hubs[0][1], 4)
+        finally:
+            await host.close()
+
+    async def test_join_tcp_and_udp(self):
+        host, _ = await host_hub(self.server, session=9)
+        player = await connect(self.server.addr[1])
+        try:
+            hub_id = next(iter(self.server.hubs))
+            await player.send(P.T_JOIN, header(4, 0), struct.pack("<Q", hub_id))
+            typ, payload = await host.read()
+            self.assertEqual(typ, P.T_INCOMING)
+            ticket = struct.unpack("<Q", payload[:8])[0]
+            attach = await connect(self.server.addr[1])
+            await attach.send(P.T_ATTACH, header(4, 0), struct.pack("<Q", ticket))
+            typ, hp = await attach.read()
+            self.assertEqual(typ, P.T_SPLICED)
+            typ, pp = await player.read()
+            self.assertEqual(typ, P.T_SPLICED)
+            pair, host_secret = struct.unpack("<IQ", hp[:12])
+            _, player_secret = struct.unpack("<IQ", pp[:12])
+            await player.writer.drain()
+            player.writer.write(b"up")
+            await player.writer.drain()
+            self.assertEqual(await attach.reader.readexactly(2), b"up")
+            attach.writer.write(b"down")
+            await attach.writer.drain()
+            self.assertEqual(await player.reader.readexactly(4), b"down")
+
+            loop = asyncio.get_running_loop()
+            pu = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            hu = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            pu.bind(("127.0.0.1", 0))
+            hu.bind(("127.0.0.1", 0))
+            pu.setblocking(False)
+            hu.setblocking(False)
+            try:
+                prefix = lambda pair, secret: P.UDP_MAGIC + P.u32(pair) + P.u64(secret)
+                player.secret = player_secret
+                hu.sendto(prefix(pair, host_secret), ("127.0.0.1", self.server.addr[1]))
+                pu.sendto(prefix(pair, player_secret), ("127.0.0.1", self.server.addr[1]))
+                await asyncio.sleep(0.1)
+                pu.sendto(prefix(pair, player_secret) + b"udp-up", ("127.0.0.1", self.server.addr[1]))
+                data, _ = await asyncio.wait_for(loop.sock_recvfrom(hu, 64), 3)
+                self.assertEqual(data, b"udp-up")
+                hu.sendto(prefix(pair, host_secret) + b"udp-down", ("127.0.0.1", self.server.addr[1]))
+                data, _ = await asyncio.wait_for(loop.sock_recvfrom(pu, 64), 3)
+                self.assertEqual(data, b"udp-down")
+            finally:
+                pu.close()
+                hu.close()
+            await attach.close()
+        finally:
+            await player.close()
+            await host.close()
+
+    async def test_session_code_find(self):
+        host, _ = await host_hub(self.server, session=21, code=b"ABCD2345")
+        try:
+            player = await connect(self.server.addr[1])
+            await player.send(P.T_FIND, header(4, 0), b"ABCD2345")
+            typ, payload = await player.read()
+            self.assertEqual(typ, P.T_HUBS4)
+            self.assertEqual(struct.unpack("<I", payload[:4])[0], 1)
+            await player.close()
+        finally:
+            await host.close()
+
+    async def test_key_room(self):
+        server = await start(lambda cfg: setattr(cfg, "key", "secret"))
+        try:
+            conn = await connect(server.addr[1])
+            await conn.send(P.T_HOST, header(4, 0), info(31))
+            typ, payload = await conn.read()
+            self.assertEqual(typ, P.T_ERROR)
+            self.assertEqual(struct.unpack("<I", payload[:4])[0], P.ERR_NOT_FOUND)
+            await conn.close()
+
+            room = P.room_from_key("secret")
+            room_header = b"MHGS" + struct.pack("<HH", P.SERVER_PROTO, 4) + room
+            conn = await connect(server.addr[1])
+            await conn.send(P.T_HOST, room_header, info(32))
+            typ, payload = await conn.read()
+            self.assertEqual(typ, P.T_HOSTED)
+            await conn.close()
+        finally:
+            await server.close()

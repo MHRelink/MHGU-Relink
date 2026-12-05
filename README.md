@@ -690,6 +690,7 @@ buttons), and screenshots come out black there.
 | `android/` | the Android app: manifest, Java activities and the APK build (`apk.mk`) |
 | `server/` | the hub (LDN) server for online multiplayer, see [server/README.md](server/README.md) |
 | `server-federated/` | the same hub server with hub federation (MHGF v2), see [server-federated/README.md](server-federated/README.md) and [docs/FEDERATION.md](docs/FEDERATION.md) |
+| `server-federated-py/` | the Python implementation of the same hub server with federation, see [server-federated-py/README.md](server-federated-py/README.md) |
 | `tests/` | host-only tests (settings, settings menu, translations) that need no game files |
 | `third_party/` | pinned sources of the libraries built in (SDL3, shaderc, FFmpeg, ImGui, FSR) |
 | `extras/` | `cheats/`: cheat files players can copy into their `cheats` folder; `pipelines.list` |

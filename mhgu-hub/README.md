@@ -10,7 +10,8 @@ This is an independent Rust implementation: it lives next to (not on top of) the
 It also implements **hub federation (MHGF v2)**: several `mhgu-hub` instances can share rooms with each other over
 Ed25519 identities, so players still connect only to their own server. The wire protocol is specified in
 [`../docs/FEDERATION.md`](../docs/FEDERATION.md); the Go implementation in
-[`../server-federated`](../server-federated) speaks the same protocol (v1/v2, LIST/FIND/JOIN, UDP, presence,
+[`../server-federated`](../server-federated) and the Python implementation in
+[`../server-federated-py`](../server-federated-py) speak the same protocol (v1/v2, LIST/FIND/JOIN, UDP, presence,
 transitive advertisements), and the two implementations are tested against each other. A shorter Rust-focused
 summary is in [`docs/FEDERATION.md`](docs/FEDERATION.md).
 

@@ -14,6 +14,8 @@
 tools/venv/
 __pycache__/
 *.pyc
+*.egg-info/
+.venv/
 *.o
 *.exe
 *.dll
@@ -37,5 +39,7 @@ server-federated/mhgu-hub-go
 server-federated/mhgu-hub-go.exe
 server-federated/mhgu-hub.identity
 server-federated/mhgu-hub.federation
+server-federated-py/mhgu-hub.identity
+server-federated-py/mhgu-hub.federation
 mhgu-hub.identity
 mhgu-hub.federation
