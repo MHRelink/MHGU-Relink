@@ -1,5 +1,39 @@
 # MHGF v3 release notes
 
+## v3.1.0 — Rust operations parity and seed fixes
+
+**Protocol version:** MHGF v3  
+**Tag:** `v3.1.0`
+
+- Rust now matches Go/Python operations: web UI, `/api/hubs`, `/.well-known/mhgu-federation`,
+  `/admin`, `/admin/log`, `/admin/approve`, optional `-web-dir`, `-web-token`.
+- Rust LAN discovery: signed `MHGFDISC` beacons on UDP 39513, candidates require approval.
+- Rust `-federation-state` persists approvals/interfaces with Go/Python state files.
+- Rust HELLO3 now advertises game and control endpoints; `-federation-auto` learns inbound
+  members, so a Rust seed works with zero pre-configuration.
+- PEERS3 wire format aligned across all three servers: PeerAd carries the 32-byte public key,
+  the signed envelope has no body-length prefix, and Go accepts both request types 55 and 62.
+- Fixes found by the seed-propagation test:
+  - Go returned `ERR_BAD_REQ` to Python/Rust `T_FED_PEERS3`, so a Go seed never introduced
+    peers; Go now accepts 55 and 62.
+  - Rust emitted a non-canonical PeerAd/envelope and was skipped by Python; both formats
+    now match Go/Python.
+
+Verified topologies with stable identities:
+
+| Seed | Members | Result |
+|---|---|---|
+| Go | Python A, Python C | A and C discover each other; both directions host/list/join with TCP + UDP |
+| Python | Rust A, Python C | Rust A learns C; both directions host/list/join |
+| Rust | Python A, Python C | Rust learns both inbound; A learns C; both directions host/list/join |
+| Go | Rust A, Python C | Rust A learns C; both directions host/list/join |
+
+Test suites: Go 37 (`go test -race`), Python 33 (`unittest`), Rust 18 (`cargo test`).
+
+---
+
+## v3.0.0 — first v3 release
+
 **Protocol version:** MHGF v3  
 **Tag:** `v3.0.0`  
 **Servers:** `server/federated/go`, `server/federated/python`, `server/federated/rust`
@@ -55,7 +89,7 @@ LIST/HOST/JOIN/ATTACH, HUBS4, session codes, PRESENCE, TCP splice, UDP relay.
 |---|---|---|
 | `server/federated/go` | Go | v3 complete |
 | `server/federated/python` | Python 3.10+ / asyncio | v3 complete |
-| `server/federated/rust` | Rust / tokio | v3 connectivity complete (no web/admin) |
+| `server/federated/rust` | Rust / tokio | v3.1 complete (web/admin/LAN included) |
 
 Interoperability was verified live: Go↔Python, Go↔Rust and Python↔Rust all
 complete v3 LIST/JOIN and cross-server direct UDP; three-way run passed before tagging.

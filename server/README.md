@@ -6,9 +6,9 @@ implementation; federation implementations share that base and differ only in MH
 | Directory | What |
 |---|---|
 | [`original/`](original/) | the original Go hub server (client protocol reference, no federation) |
-| [`federated/go/`](federated/go/) | Go federation implementation (MHGF v2 today) |
-| [`federated/python/`](federated/python/) | Python/asyncio federation implementation (MHGF v2 today) |
-| [`federated/rust/`](federated/rust/) | Rust rewrite targeting MHGF v3 |
+| [`federated/go/`](federated/go/) | Go federation implementation (MHGF v3) |
+| [`federated/python/`](federated/python/) | Python/asyncio federation implementation (MHGF v3) |
+| [`federated/rust/`](federated/rust/) | Rust/tokio federation implementation (MHGF v3) |
 
 - Federation wire format (current): [`../docs/FEDERATION.md`](../docs/FEDERATION.md)
 - MHGF v3 design: [`../docs/FEDERATION-V3.md`](../docs/FEDERATION-V3.md)

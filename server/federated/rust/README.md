@@ -22,22 +22,34 @@ same as [`../../original/`](../../original/); the federation layer targets **MHG
 - **JOIN by session code across servers**: the code is proxied with `has_code`
 - **presence/friends**: game `PRESENCE`/`FRIENDS` plus a duplex `FED_PRESENCE_EXT` stream
   (snapshot, updates, 20s heartbeat, TTL tombstones) merged into local answers
+- **zero-config seed**: HELLO3 carries game/control endpoints, so `-federation-auto` learns
+  inbound members without pre-configuring their ids or addresses
+- **web/admin**: `/api/hubs`, `/.well-known/mhgu-federation`, `/admin`, `/admin/log`,
+  `/admin/approve`, optional `-web-dir` static files
+- **LAN discovery**: signed `MHGFDISC` beacons on UDP 39513; candidates need approval
+- **persistent approvals**: `-federation-state` stores allow/peer entries shared with Go/Python
 - tests: local host/list/join, v3 TLS signed list, federated join, JOIN by code, direct and
-  transitive punch, and cross-server presence with expiry
+  transitive punch, cross-server presence, web/admin, LAN beacon and approvals
 
 ## Flags
 
 ```
 -addr :39510 -control :39514 -identity FILE
 -federate ADDR,ID[,NAME] -federation-allow ID -federation-auto
+-federation-auto-max N     introduced-peer limit (default 64)
 -federation-transitive N   advertise/join/punch up to N extra hops (default 0)
 -federation-presence on|off
 -advertise HOST:PORT
+-web :39511 -web-token TOKEN -web-dir DIR
+-discover-lan
+-federation-state FILE      persisted allow/peer approvals (default mhgu-hub.federation)
 ```
+
+`-federation-auto` is transitive trust: enable it only inside a trusted federation.
 
 ## Not implemented
 
-- web UI, `/api/hubs` and `/.well-known/mhgu-federation` (out of scope for this release)
 - plain (non-extended) v2 presence streams; v3 `FED_PRESENCE_EXT` only
-- auto-adding inbound peers from HELLO3 for zero-config transitive chains (configure the
-  middle server with the joining peer's id, as the tests do)
+- v2 fallback is not offered: this server is v3-only, like Go/Python defaults
+- `-federate` takes `ADDR,ID[,NAME]`, not a well-known URL; the control port is derived
+  from the game host (`:39514`) or can be supplied by persisted peer state

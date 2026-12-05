@@ -1,6 +1,6 @@
 # MHGF v3 协议设计（定稿）
 
-状态：**设计已定稿，代码迁移按实现清单推进**。  
+状态：**已定稿并实现；Go / Python / Rust 三端 v3.1 完成**。  
 目标：把已经落地的跨服直连、传递直连、PEERS 自动组网正式收进 v3，同时补上**控制面 TLS**、
 **带 origin 签名的广告**、**默认只允许 v3**。继续兼容 v2（显式开启），**彻底移除 v1**。
 
@@ -199,12 +199,14 @@ v3 要求所有实现支持：
 
 - [x] Go `server/federated/go`：控制端口 TLS、HELLO3、签名 HUBS3/FIND/PEERS3、JOIN v3、直连与自动组网
 - [x] Python `server/federated/python`：同上
-- [x] Rust `server/federated/rust`：TLS 控制面、签名 LIST/FIND、联邦 JOIN、PEERS3 自动组网、
-      直连/传递打洞、presence 已实现；web/well-known/admin 按范围明确不实现
-- [ ] Rust：tokio 大厅协议、TLS 控制端口、HELLO3、PEERS3、直连与自动组网
+- [x] Rust `server/federated/rust`：tokio 大厅协议、TLS 控制面、HELLO3、签名 LIST/FIND/PEERS3、
+      联邦 JOIN、直连/传递打洞、presence、web/well-known/admin、LAN 发现、状态持久化
+- [x] Rust 种子：HELLO3 携带 game/control endpoint，`-federation-auto` 自动学习入站成员
+- [x] PEERS3 线格式三端对齐：PeerAd 含公钥、签名信封无 body 长度前缀、
+      请求类型 62 与旧的 55 都接受
 - [x] 互操作矩阵：Go↔Python、Go↔Rust、Python↔Rust 的 v3 LIST/JOIN/跨服直连已实测；v2(min=2) 兼容保留
 - [ ] `peer-probe` 增加 `-v3` / TLS 控制探测
-- [x] Go/Python 管理页显示 peer 版本/降级；Rust 不提供 web（按范围）
+- [x] 三端管理页显示 peer 版本/降级；Rust 也提供 web/admin/well-known
 
 ## 8. 安全边界
 
