@@ -36,6 +36,7 @@ pub struct Config {
     pub transitive: u8,
     pub federation_presence: bool,
     pub max_presence: usize,
+    pub presence_ttl_secs: u64,
 }
 
 impl Default for Config {
@@ -57,6 +58,7 @@ impl Default for Config {
             transitive: 0,
             federation_presence: true,
             max_presence: 2000,
+            presence_ttl_secs: p::PRESENCE_TTL_SECS,
         }
     }
 }
@@ -560,7 +562,6 @@ impl Server {
                         continue;
                     }
                 }
-                ad.hops = ad.hops;
                 f.remote.insert(aid, crate::federation::RemoteAd {
                     alias: aid, peer: idx, ad, room, seen: Instant::now(),
                 });
@@ -619,7 +620,6 @@ impl Server {
                         let avoid: Vec<u64> = self.hubs.read().await.keys().copied().collect();
                         let alias = { let mut fed = self.fed.write().await; fed.alias_for(&ad.origin, ad.hub_id, &avoid) };
                         let mut fed = self.fed.write().await;
-                        ad.hops = ad.hops;
                         fed.remote.insert(alias, crate::federation::RemoteAd { alias, peer: idx, ad: ad.clone(), room: [0u8; 16], seen: Instant::now() });
                         entries.push((alias, ad.info, ad.link_proto, ad.code));
                         break;
@@ -746,15 +746,15 @@ impl Server {
             if hops == 0 || hops > self.cfg.transitive {
                 let mut s = stream; send_error(&mut s, p::ERR_NOT_FOUND).await?; return Ok(());
             }
-            let mut remote = { self.fed.read().await.remote.values().find(|r| r.ad.origin == origin && r.ad.hub_id == hub).cloned() };
+            let mut remote = self.fed.read().await.remote.values().find(|r| r.ad.origin == origin && r.ad.hub_id == hub).cloned();
             if remote.is_none() && self.cfg.transitive > 0 {
                 self.list_ext_hubs(room, self.cfg.transitive, vec![self.identity.id.clone()]).await;
-                remote = { self.fed.read().await.remote.values().find(|r| r.ad.origin == origin && r.ad.hub_id == hub).cloned() };
+                remote = self.fed.read().await.remote.values().find(|r| r.ad.origin == origin && r.ad.hub_id == hub).cloned();
                 if remote.is_none() && code.is_some() {
                     let mut c8 = [0u8; p::CODE_LEN];
                     c8.copy_from_slice(code.as_ref().unwrap());
                     self.find_ext_hubs(c8, self.cfg.transitive, vec![self.identity.id.clone()]).await;
-                    remote = { self.fed.read().await.remote.values().find(|r| r.ad.origin == origin && r.ad.hub_id == hub).cloned() };
+                    remote = self.fed.read().await.remote.values().find(|r| r.ad.origin == origin && r.ad.hub_id == hub).cloned();
                 }
             }
             let Some(remote) = remote else { let mut s = stream; send_error(&mut s, p::ERR_NOT_FOUND).await?; return Ok(()); };
@@ -952,7 +952,7 @@ impl Server {
             if f != id { friends.insert(f); }
         }
         let now = Instant::now();
-        let ttl = Duration::from_secs(p::PRESENCE_TTL_SECS);
+        let ttl = Duration::from_secs(self.cfg.presence_ttl_secs);
         let mut count = 0usize;
         let mut out: Vec<u8> = Vec::new();
         let mut tail: Vec<u8> = Vec::new();
@@ -1101,7 +1101,7 @@ impl Server {
             if !self.cfg.federation_presence { return; }
             {
                 let mut store = self.presence.lock().await;
-                let ttl = Duration::from_secs(p::PRESENCE_TTL_SECS);
+                let ttl = Duration::from_secs(self.cfg.presence_ttl_secs);
                 let gone = Self::prune_presence_locked(&mut store, ttl, self.identity.id.as_str());
                 drop(store);
                 for u in gone { self.forward_remote(&u, "").await; self.broadcast_presence(u, true).await; }
