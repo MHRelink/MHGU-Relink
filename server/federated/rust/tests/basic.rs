@@ -45,7 +45,7 @@ fn info(session: u8) -> [u8; p::NETINFO_SIZE] {
 
 #[tokio::test]
 async fn host_list_join_tcp() {
-    let cfg = Config { addr: "127.0.0.1:0".into(), identity_file: String::new(), ..Config::default() };
+    let cfg = Config { addr: "127.0.0.1:0".into(), control: "127.0.0.1:0".into(), identity_file: String::new(), ..Config::default() };
     let srv = Server::bind(cfg).await.unwrap();
     let addr = srv.addr();
 

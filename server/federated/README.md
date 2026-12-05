@@ -4,9 +4,9 @@ The same MHGF federation protocol implemented three times, next to the original 
 
 | Directory | Language | State |
 |---|---|---|
-| [`go/`](go/) | Go | MHGF v2 (cross-server direct UDP, transitive direct, auto mesh) |
-| [`python/`](python/) | Python 3.10+ / asyncio | MHGF v2 (same feature set) |
-| [`rust/`](rust/) | Rust / tokio | rewritten from Go/Python, targets **MHGF v3** first |
+| [`go/`](go/) | Go | **MHGF v3** (TLS control, signed ads, PEERS3, direct/punch, auto mesh) |
+| [`python/`](python/) | Python 3.10+ / asyncio | **MHGF v3** (same feature set) |
+| [`rust/`](rust/) | Rust / tokio | MHGF v3 core + TLS control, signed LIST/FIND, federated JOIN, PEERS3 |
 
 Shared documents:
 
