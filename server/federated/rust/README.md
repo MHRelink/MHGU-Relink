@@ -15,20 +15,29 @@ same as [`../../original/`](../../original/); the federation layer targets **MHG
   INCOMING/ATTACH/SPLICED, TCP splice and UDP prefix bridge
 - federated FIND: local code first, then signed `HUBS3` from peers
 - signed `PEERS3` introductions and `-federation-auto` automatic peer/mesh join
-- tests: local host/list/join, v3 TLS signed list, and a full federated join
+- **cross-server direct UDP**: `PUNCH_ASK`/`PUNCH_ADDR` over TLS control, with `_EXT` hop
+  budgets for transitive chains; the origin pair id is reused on every leg and the relay
+  bridge stays as fallback
+- **transitive federation**: `HUBS_EXT3` `LIST_EXT`/`FIND_EXT` and `JOIN_EXT`
+- **JOIN by session code across servers**: the code is proxied with `has_code`
+- **presence/friends**: game `PRESENCE`/`FRIENDS` plus a duplex `FED_PRESENCE_EXT` stream
+  (snapshot, updates, 20s heartbeat, TTL tombstones) merged into local answers
+- tests: local host/list/join, v3 TLS signed list, federated join, JOIN by code, direct and
+  transitive punch, and cross-server presence with expiry
 
-## In progress
+## Flags
 
-- `PEERS3` introductions and `-federation-auto`
-- federated FIND, transitive direct UDP, cross-server punch
-- presence/friends list and web/well-known page
-
-## Build / test
-
-```sh
-cargo build --release
-cargo test
-./target/release/mhgu-hub -addr :39510 -identity mhgu-hub.identity
+```
+-addr :39510 -control :39514 -identity FILE
+-federate ADDR,ID[,NAME] -federation-allow ID -federation-auto
+-federation-transitive N   advertise/join/punch up to N extra hops (default 0)
+-federation-presence on|off
+-advertise HOST:PORT
 ```
 
-The original Go server remains the normative client-protocol implementation.
+## Not implemented
+
+- web UI, `/api/hubs` and `/.well-known/mhgu-federation` (out of scope for this release)
+- plain (non-extended) v2 presence streams; v3 `FED_PRESENCE_EXT` only
+- auto-adding inbound peers from HELLO3 for zero-config transitive chains (configure the
+  middle server with the joining peer's id, as the tests do)
