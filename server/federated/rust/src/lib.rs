@@ -7,5 +7,8 @@
 
 pub mod identity;
 pub mod protocol;
+pub mod server;
 
 pub use identity::Identity;
+
+pub use server::{Config, Server};

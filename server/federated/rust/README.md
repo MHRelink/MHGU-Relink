@@ -1,11 +1,27 @@
 # MHGU hub server — Rust (MHGF v3)
 
-This directory is a from-scratch Rust rewrite based on the Go/Python implementations.
-It targets **MHGF v3** first: TLS 1.3 control plane, Ed25519 identities, origin-signed hub
-advertisements, `PEERS3` introductions, cross-server direct UDP (including transitive
-chains) and automatic mesh membership. The game-facing protocol is the same as
-[`../../original/`](../../original/).
+A from-scratch Rust rewrite based on the Go/Python servers. The game-facing protocol is the
+same as [`../../original/`](../../original/); the federation layer targets **MHGF v3**.
 
-The old `mhgu-hub/` tree was removed; this implementation is the only Rust server.
+## Implemented
 
-> Implementation is in progress. See the module layout and `docs/FEDERATION-V3.md`.
+- async tokio hub server: LIST / HOST / JOIN / ATTACH / UPDATE / PING, HUBS4, FIND
+- TCP splice and UDP relay with `MHGQ`/`MHGP` local hole punching
+- Ed25519 identity, control-frame codec, MHGS header parsing, room/friend helpers
+- **v3 origin-signed HubAd** encode/decode/verify with timestamp window and tests
+
+## In progress
+
+- MHGF v3 control port (TLS 1.3), HELLO3, signed `HUBS3`/`PEERS3`
+- federated LIST/FIND/JOIN proxy, transitive direct UDP, `PEERS3` auto mesh
+- presence/friends list and web/well-known page
+
+## Build / test
+
+```sh
+cargo build --release
+cargo test
+./target/release/mhgu-hub -addr :39510 -identity mhgu-hub.identity
+```
+
+The original Go server remains the normative client-protocol implementation.
