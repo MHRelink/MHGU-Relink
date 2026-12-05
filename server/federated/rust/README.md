@@ -11,11 +11,14 @@ same as [`../../original/`](../../original/); the federation layer targets **MHG
 - **MHGF v3 control port**: TLS 1.3, HELLO3/CHALLENGE3/AUTH3, signed `HUBS3` LIST
 - **v3 origin-signed HubAd** encode/decode/verify with timestamp window and tests
 - remote signed hubs merged into the local list
+- **federated JOIN proxy** over a plaintext v3 game connection: remote hub alias,
+  INCOMING/ATTACH/SPLICED, TCP splice and UDP prefix bridge
+- tests: local host/list/join, v3 TLS signed list, and a full federated join
 
 ## In progress
 
 - `PEERS3` introductions and `-federation-auto`
-- federated FIND/JOIN proxy, transitive direct UDP
+- federated FIND, transitive direct UDP, cross-server punch
 - presence/friends list and web/well-known page
 
 ## Build / test

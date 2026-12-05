@@ -163,7 +163,17 @@ where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
     let (t, hello) = read_frame(stream, p::FED_MAX_FRAME).await?;
-    if t != p::T_FED_HELLO3 || hello.len() < 7 + p::FED_NONCE || &hello[..4] != p::FED_MAGIC {
+    if t != p::T_FED_HELLO3 {
+        return Err(bad("not a v3 hello"));
+    }
+    server_auth(stream, identity, allow, &hello, name, advert).await
+}
+
+pub async fn server_auth<S>(stream: &mut S, identity: &Identity, allow: &[String], hello: &[u8], name: &str, advert: &str) -> std::io::Result<String>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    if hello.len() < 7 + p::FED_NONCE || &hello[..4] != p::FED_MAGIC {
         return Err(bad("not a v3 hello"));
     }
     if u16::from_le_bytes([hello[4], hello[5]]) != p::FED_VERSION3 {
