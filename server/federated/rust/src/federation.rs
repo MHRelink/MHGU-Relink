@@ -1,6 +1,7 @@
 //! MHGF v3 federation: TLS control connections, HELLO3, signed hub ads and proxied joins.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::io::Write as _;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -21,6 +22,105 @@ pub struct Peer {
     pub id: String,
     pub name: String,
     pub control: String,
+}
+
+// ---- LAN discovery (MHGFDISC) -------------------------------------------
+
+/// Lan discovery beacons, as Go and Python send them.
+pub const DISCOVERY_MAGIC: &[u8; 8] = b"MHGFDISC";
+pub const DISCOVERY_PORT: u16 = 39513;
+pub const DISCOVERY_EVERY: Duration = Duration::from_secs(30);
+pub const CANDIDATE_TTL: Duration = Duration::from_secs(90);
+
+pub struct Beacon {
+    pub id: String,
+    pub name: String,
+    pub endpoint: String,
+    pub public: [u8; 32],
+}
+
+/// `MHGFDISC` | u16 1 | u8 id_len | id | pk32 | u8 endpoint_len | endpoint | u8 name_len | name | sig[64].
+pub fn beacon(identity: &Identity, endpoint: &str, name: &str) -> Vec<u8> {
+    let id = identity.id.as_bytes();
+    let ep = endpoint.as_bytes();
+    let nm = &name.as_bytes()[..name.len().min(64)];
+    let mut b = Vec::with_capacity(8 + 2 + 1 + id.len() + 32 + 1 + ep.len() + 1 + nm.len() + 64);
+    b.extend_from_slice(DISCOVERY_MAGIC);
+    b.extend_from_slice(&1u16.to_le_bytes());
+    b.push(id.len().min(255) as u8);
+    b.extend_from_slice(&id[..id.len().min(255)]);
+    b.extend_from_slice(&identity.public);
+    b.push(ep.len().min(255) as u8);
+    b.extend_from_slice(&ep[..ep.len().min(255)]);
+    b.push(nm.len() as u8);
+    b.extend_from_slice(nm);
+    let sig = identity.sign(&[&b]);
+    b.extend_from_slice(&sig);
+    b
+}
+
+pub fn parse_beacon(b: &[u8]) -> Option<Beacon> {
+    if b.len() < 8 + 2 + 1 + 1 + 32 + 1 + 1 + 64 || &b[..8] != DISCOVERY_MAGIC {
+        return None;
+    }
+    if u16::from_le_bytes([b[8], b[9]]) != 1 {
+        return None;
+    }
+    let mut at = 10usize;
+    let il = b[at] as usize;
+    at += 1;
+    if at + il + 32 + 1 > b.len() {
+        return None;
+    }
+    let id = String::from_utf8_lossy(&b[at..at + il]).into_owned();
+    at += il;
+    let mut public = [0u8; 32];
+    public.copy_from_slice(&b[at..at + 32]);
+    at += 32;
+    let el = b[at] as usize;
+    at += 1;
+    if at + el + 1 > b.len() {
+        return None;
+    }
+    let endpoint = String::from_utf8_lossy(&b[at..at + el]).into_owned();
+    at += el;
+    let nl = b[at] as usize;
+    at += 1;
+    if at + nl + 64 > b.len() {
+        return None;
+    }
+    let name = String::from_utf8_lossy(&b[at..at + nl]).into_owned();
+    at += nl;
+    let sig: [u8; 64] = b[at..at + 64].try_into().ok()?;
+    if identity_id(&public) != id || !Identity::verify(&public, &[&b[..at]], &sig) {
+        return None;
+    }
+    Some(Beacon { id, name, endpoint, public })
+}
+
+/// The game endpoint a beacon names, substituting the sender's IP for a wildcard host.
+pub fn candidate_endpoint(endpoint: &str, from: std::net::IpAddr) -> Option<String> {
+    let (host, port) = match endpoint.rsplit_once(':') {
+        Some((h, p)) if p.parse::<u16>().is_ok() => (h.trim_matches(['[', ']']).to_string(), p.to_string()),
+        _ => (endpoint.trim_matches(['[', ']']).to_string(), "39510".to_string()),
+    };
+    if host.is_empty() || host == "0.0.0.0" || host == "::" {
+        let text = match from {
+            std::net::IpAddr::V4(ip) => ip.to_string(),
+            std::net::IpAddr::V6(ip) => format!("[{ip}]"),
+        };
+        Some(format!("{text}:{port}"))
+    } else {
+        Some(format!("{host}:{port}"))
+    }
+}
+
+/// The TLS control endpoint that goes with a game endpoint (default control port).
+pub fn control_for(game_addr: &str) -> String {
+    match game_addr.rsplit_once(':') {
+        Some((host, _)) if !host.is_empty() => format!("{host}:39514"),
+        _ => format!("{game_addr}:39514"),
+    }
 }
 
 #[derive(Clone)]
@@ -373,6 +473,85 @@ pub fn parse_punch_addr(p: &[u8]) -> Option<(std::net::SocketAddr, u64)> {
     let port = u16::from_be_bytes([p[16], p[17]]);
     let dkey = u64::from_le_bytes(p[18..26].try_into().ok()?);
     Some((std::net::SocketAddr::from((ip, port)), dkey))
+}
+
+// ---- federation state (-federation-state) -------------------------------
+
+/// Load `allow ID` / `peer ID ADDR [control:ADDR] NAME` lines (Go layout; `control=` is accepted too).
+pub fn load_state(path: &str, allow: &mut Vec<String>, peers: &mut Vec<Peer>) {
+    if path.is_empty() || path == "none" {
+        return;
+    }
+    let Ok(text) = std::fs::read_to_string(path) else { return };
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let fields: Vec<&str> = line.split_whitespace().collect();
+        if fields.len() < 2 || !fields[1].starts_with(crate::identity::ID_PREFIX) {
+            continue;
+        }
+        match fields[0] {
+            "allow" => {
+                if !allow.iter().any(|a| a == fields[1]) {
+                    allow.push(fields[1].to_string());
+                }
+            }
+            "peer" if fields.len() >= 3 => {
+                let addr = fields[2].to_string();
+                let mut control = String::new();
+                let mut name = Vec::new();
+                for field in &fields[3..] {
+                    if let Some(c) = field.strip_prefix("control:") {
+                        control = c.to_string();
+                    } else if let Some(c) = field.strip_prefix("control=") {
+                        control = c.to_string();
+                    } else {
+                        name.push(*field);
+                    }
+                }
+                if !peers.iter().any(|p| p.id == fields[1] || p.addr == addr) {
+                    peers.push(Peer { addr, id: fields[1].to_string(), name: name.join(" "), control });
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Write approvals: one `allow` line per identity and one `peer` line per keyed peer.
+pub fn save_state(path: &str, allow: &[String], peers: &[Peer]) -> std::io::Result<()> {
+    if path.is_empty() || path == "none" {
+        return Ok(());
+    }
+    let mut out = String::from("# mhgu-hub federation approvals (edited by the admin page; one id per line)\n");
+    let mut seen = HashSet::new();
+    for id in allow {
+        if id.starts_with(crate::identity::ID_PREFIX) && seen.insert(id.clone()) {
+            out.push_str(&format!("allow {id}\n"));
+        }
+    }
+    let mut seen_peers = HashSet::new();
+    for p in peers {
+        if !p.id.starts_with(crate::identity::ID_PREFIX) || !seen_peers.insert(p.id.clone()) {
+            continue;
+        }
+        let control = if p.control.is_empty() { String::new() } else { format!(" control:{}", p.control) };
+        let name = if p.name.is_empty() { &p.addr } else { &p.name };
+        out.push_str(&format!("peer {} {}{} {}\n", p.id, p.addr, control, name));
+    }
+    let tmp = format!("{path}.new");
+    {
+        let mut f = std::fs::File::create(&tmp)?;
+        f.write_all(out.as_bytes())?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = f.set_permissions(std::fs::Permissions::from_mode(0o600));
+        }
+    }
+    std::fs::rename(&tmp, path)
 }
 
 
