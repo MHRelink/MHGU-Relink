@@ -27,6 +27,9 @@
 
 # MHGU Recomp
 
+> **Source:** This repository is a copy of [morerokk/MHGURecomp](https://github.com/morerokk/MHGURecomp).
+> All credit for the original work goes to its author, **Rokk**.
+
 A native PC port of **Monster Hunter Generations Ultimate** (Nintendo Switch, version 1.4.0), made by statically
 recompiling the game's 32-bit ARM code to C and running it on a host runtime. Switch system services and the NVN
 graphics API are reimplemented on Windows, Linux and Android, with Vulkan for rendering.

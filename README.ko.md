@@ -27,6 +27,9 @@
 
 # MHGU Recomp
 
+> **출처:** 이 저장소는 [morerokk/MHGURecomp](https://github.com/morerokk/MHGURecomp)의 사본입니다.
+> 원본 작업에 대한 모든 공적은 원저자 **Rokk**에게 있습니다.
+
 **Monster Hunter Generations Ultimate**(Nintendo Switch, 버전 1.4.0)의 네이티브 PC 포트입니다. 게임의 32비트 ARM 코드를
 C로 정적 리컴파일하고, 이를 호스트 런타임 위에서 실행합니다. Switch 시스템 서비스와 NVN 그래픽 API를 Windows, Linux,
 Android에서 다시 구현했으며, 렌더링에는 Vulkan을 사용합니다.

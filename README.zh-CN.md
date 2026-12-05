@@ -27,6 +27,8 @@
 
 # MHGU Recomp
 
+> **来源：** 本仓库复制自 [morerokk/MHGURecomp](https://github.com/morerokk/MHGURecomp)，原始项目的代码与贡献均归原作者 **Rokk** 所有。
+
 **怪物猎人 XX 超究极版**（Monster Hunter Generations Ultimate，Nintendo Switch，1.4.0 版）的原生 PC 移植版。它把游戏的 32 位 ARM 代码静态重编译为 C 代码，并运行在宿主运行时之上。Switch 的系统服务和 NVN 图形 API 在 Windows、Linux 和 Android 上重新实现，渲染使用 Vulkan。
 
 > **本项目不包含任何游戏文件**。你需要自己的游戏副本，从你自己的 Switch 中导出。本项目不讲解如何导出，也不提供游戏文件、密钥或指向它们的链接。
