@@ -1,19 +1,19 @@
-// Hub federation (MHGF v1/v2): two servers that know each other share their hubs.
+// Hub federation (MHGF v3, with v2 available under -federation-min-version 2).
 //
 // A client still talks to one server. That server lists a peer's hubs under an alias it invents, and a
 // JOIN for one is proxied: this server opens an authenticated connection to the peer, asks it to join the
 // hub, and splices the player's stream to that connection. UDP is bridged by rewriting the MHGR relay
 // prefix on each leg. Peers are direct by default; -federation-transitive N forwards advertisements (and
-// joins) across up to N extra hops. Federated legs always stay on the relay (no hole punching).
+// joins) across up to N extra hops. Federated legs stay on the relay unless both games ask for direct UDP.
 //
-// Wire format (MHGF): HELLO2 (version 2, id, public key, name, client nonce) / CHALLENGE2 (id, key,
-// server nonce, signature) / AUTH2 (signature), or HELLO / CHALLENGE / AUTH (HMAC-SHA256 of a shared
-// token), OK, then one request: LIST, FIND or JOIN. See docs/FEDERATION.md.
+// Wire format (MHGF v3): a TLS 1.3 control port carries HELLO3/CHALLENGE3/AUTH3, signed hub ads (HUBS3,
+// HUBS_EXT3), signed peer introductions (PEERS3_SIG), presence and punch negotiation. The plaintext game
+// port also accepts HELLO3 for JOIN/ATTACH. v1 (shared token) is refused; v2 is still accepted when
+// -federation-min-version 2. See docs/FEDERATION-V3.md and docs/FEDERATION.md.
 package main
 
 import (
 	"bytes"
-	"crypto/hmac"
 	crand "crypto/rand"
 	"crypto/sha256"
 	"encoding/binary"
@@ -35,7 +35,6 @@ import (
 
 const (
 	fedMagic       = "MHGF"
-	fedVersion     = 1
 	fedVersion2    = 2
 	fedMaxFrame    = 1 << 20
 	fedHubsMax     = 64
@@ -47,16 +46,13 @@ const (
 	discoveryMagic = "MHGFDISC"
 	discoveryEvery = 30 * time.Second
 	candidateTTL   = 90 * time.Second
-	fedAuthSalt    = "MHGU federation auth v1"
 	fedAuth2Salt   = "MHGU federation auth v2"
 	fedIDPrefix    = "ed25519:"
 )
 
-// Federation frame types (see docs/FEDERATION.md).
+// Federation frame types (see docs/FEDERATION-V3.md). Types 32-34 are HELLO3/CHALLENGE3/AUTH3;
+// v1 used the same values and is refused by version.
 const (
-	tFedHello             = 32
-	tFedChallenge         = 33
-	tFedAuth              = 34
 	tFedOK                = 35
 	tFedList              = 36
 	tFedFind              = 37
@@ -79,17 +75,23 @@ const (
 )
 
 type Peer struct {
-	Addr  string // host:port, or http://host:port (well-known)
-	Token string // v1 shared token
-	Name  string
-	Key   string // expected ed25519:<id> (v2); empty: v1
+	Addr    string // host:port, or http://host:port (well-known)
+	Name    string
+	Key     string   // expected ed25519:<id>
+	Control string   // control endpoint host:port (empty: host of Addr, port 39514)
+	Pub     [32]byte // public key, when already known (peer introductions)
 }
 
 type peerState struct {
 	cfg          Peer
 	name         string
 	addr         string // resolved host:port after well-known
+	control      string // TLS control endpoint
 	url          string
+	public       [32]byte
+	havePub      bool
+	version      int // last negotiated MHGF version (0: not yet)
+	degraded     bool
 	lastOK       time.Time
 	lastErr      string
 	rttMS        uint64
@@ -98,17 +100,21 @@ type peerState struct {
 }
 
 type remoteHub struct {
-	alias   uint64
-	peer    int
-	origin  string
-	hops    uint8
-	id      uint64
-	proto   uint16
-	code    [codeLen]byte
-	info    [netInfoSize]byte
-	room    [16]byte
-	created time.Time
-	seen    time.Time
+	alias     uint64
+	peer      int
+	origin    string
+	originPub [32]byte
+	hops      uint8
+	id        uint64
+	proto     uint16
+	code      [codeLen]byte
+	info      [netInfoSize]byte
+	room      [16]byte
+	issuedAt  uint64
+	sig       [64]byte
+	signed    bool
+	created   time.Time
+	seen      time.Time
 }
 
 type hubKey struct {
@@ -220,7 +226,10 @@ func (s *Server) addPeer(cfg Peer) {
 	if strings.HasPrefix(cfg.Addr, "http://") || strings.HasPrefix(cfg.Addr, "https://") {
 		url = cfg.Addr
 	}
-	p := &peerState{cfg: cfg, name: cfg.Name, url: url}
+	p := &peerState{cfg: cfg, name: cfg.Name, url: url, control: cfg.Control}
+	if cfg.Pub != ([32]byte{}) {
+		p.public, p.havePub = cfg.Pub, true
+	}
 	if url == "" {
 		p.addr = cfg.Addr
 	}
@@ -236,7 +245,7 @@ func (s *Server) peerSnapshot(idx int) (*peerState, error) {
 	p := *s.fed.peers[idx]
 	s.mu.Unlock()
 	if p.url != "" && (p.addr == "" || time.Since(p.lastDiscover) > time.Minute) {
-		id, endpoint, pub, err := fetchWellKnown(p.url)
+		id, endpoint, control, pub, err := fetchWellKnown(p.url)
 		if err != nil {
 			s.peerError(idx, err)
 			return nil, err
@@ -252,10 +261,12 @@ func (s *Server) peerSnapshot(idx int) (*peerState, error) {
 			return nil, err
 		}
 		p.addr = endpoint
+		p.control = control
 		p.cfg.Key = id
 		s.mu.Lock()
 		if idx < len(s.fed.peers) {
 			s.fed.peers[idx].addr = endpoint
+			s.fed.peers[idx].control = control
 			s.fed.peers[idx].cfg.Key = id
 			s.fed.peers[idx].lastDiscover = time.Now()
 			// The name of a URL peer becomes its id, for logs and presence.
@@ -299,20 +310,6 @@ func nonce() []byte {
 	return b
 }
 
-func hmacSHA256(key, parts []byte) []byte {
-	h := hmac.New(sha256.New, key)
-	h.Write(parts)
-	return h.Sum(nil)
-}
-
-func matchParts(parts ...[]byte) []byte {
-	var b []byte
-	for _, p := range parts {
-		b = append(b, p...)
-	}
-	return b
-}
-
 func auth2Parts(bPub, aPub, aNonce, bNonce []byte, bID, aID string) [][]byte {
 	return [][]byte{[]byte(fedAuth2Salt), bPub, aPub, aNonce, bNonce, []byte(bID), []byte(aID)}
 }
@@ -334,123 +331,6 @@ func dialPeer(p *peerState, timeout time.Duration) (*net.TCPConn, error) {
 	return tc, nil
 }
 
-// handshake proves the peer's identity and leaves the connection ready for one request.
-func (s *Server) handshake(c *net.TCPConn, p *peerState, timeout time.Duration) error {
-	if p.cfg.Key == "" {
-		return s.handshakeV1(c, p, timeout)
-	}
-	me := s.identity
-	client := nonce()
-	name := []byte(s.cfg.FederationName)
-	if len(name) > 64 {
-		name = name[:64]
-	}
-	hello := []byte(fedMagic)
-	hello = binary.LittleEndian.AppendUint16(hello, fedVersion2)
-	hello = append(hello, byte(len(me.ID)))
-	hello = append(hello, me.ID...)
-	hello = append(hello, me.Public[:]...)
-	hello = append(hello, byte(len(name)))
-	hello = append(hello, name...)
-	hello = append(hello, client...)
-	if ep := s.advertisedEndpoint(); ep != "" {
-		hello = append(hello, byte(len(ep)))
-		hello = append(hello, ep...)
-	}
-	if err := writeFrame(c, frame(tFedHello2, hello)); err != nil {
-		return err
-	}
-	t, payload, err := readFrame(c, fedMaxFrame)
-	if err != nil {
-		return err
-	}
-	if t == tError && len(payload) >= 4 {
-		return remoteCode(binary.LittleEndian.Uint32(payload))
-	}
-	if t != tFedChallenge2 || len(payload) < 1+32+fedNonce+64 {
-		return errors.New("not an identity challenge")
-	}
-	il := int(payload[0])
-	if len(payload) < 1+il+32+fedNonce+64 {
-		return errors.New("short identity challenge")
-	}
-	bID := string(payload[1 : 1+il])
-	var bPub [32]byte
-	copy(bPub[:], payload[1+il:1+il+32])
-	bNonce := payload[1+il+32 : 1+il+32+fedNonce]
-	sigB := payload[1+il+32+fedNonce : 1+il+32+fedNonce+64]
-	if identityID(bPub) != bID || p.cfg.Key != bID {
-		return errors.New("the peer's identity is not the one expected")
-	}
-	parts := auth2Parts(bPub[:], me.Public[:], client, bNonce, bID, me.ID)
-	if !verifyParts(bPub, sigB, parts...) {
-		return errors.New("the peer's identity signature is invalid")
-	}
-	sigA := me.sign(parts...)
-	if err := writeFrame(c, frame(tFedAuth2, sigA)); err != nil {
-		return err
-	}
-	t, payload, err = readFrame(c, fedMaxFrame)
-	if err != nil {
-		return err
-	}
-	if t == tError && len(payload) >= 4 {
-		return remoteCode(binary.LittleEndian.Uint32(payload))
-	}
-	if t != tFedOK {
-		return errors.New("federation identity refused")
-	}
-	c.SetDeadline(time.Time{})
-	return nil
-}
-
-func (s *Server) handshakeV1(c *net.TCPConn, p *peerState, timeout time.Duration) error {
-	client := nonce()
-	name := []byte(s.cfg.FederationName)
-	if len(name) > 64 {
-		name = name[:64]
-	}
-	hello := []byte(fedMagic)
-	hello = binary.LittleEndian.AppendUint16(hello, fedVersion)
-	hello = append(hello, byte(len(name)))
-	hello = append(hello, name...)
-	hello = append(hello, client...)
-	if ep := s.advertisedEndpoint(); ep != "" {
-		hello = append(hello, byte(len(ep)))
-		hello = append(hello, ep...)
-	}
-	if err := writeFrame(c, frame(tFedHello, hello)); err != nil {
-		return err
-	}
-	t, payload, err := readFrame(c, fedMaxFrame)
-	if err != nil {
-		return err
-	}
-	if t == tError && len(payload) >= 4 {
-		return remoteCode(binary.LittleEndian.Uint32(payload))
-	}
-	if t != tFedChallenge || len(payload) < fedNonce {
-		return errors.New("not a federation challenge")
-	}
-	server := payload[:fedNonce]
-	mac := hmacSHA256([]byte(p.cfg.Token), matchParts([]byte(fedAuthSalt), client, server))
-	if err := writeFrame(c, frame(tFedAuth, mac)); err != nil {
-		return err
-	}
-	t, payload, err = readFrame(c, fedMaxFrame)
-	if err != nil {
-		return err
-	}
-	if t == tError && len(payload) >= 4 {
-		return remoteCode(binary.LittleEndian.Uint32(payload))
-	}
-	if t != tFedOK {
-		return errors.New("federation auth refused")
-	}
-	c.SetDeadline(time.Time{})
-	return nil
-}
-
 type remoteCode uint32
 
 func (e remoteCode) Error() string { return fmt.Sprintf("peer error %d", uint32(e)) }
@@ -467,90 +347,46 @@ func errorCode(err error) (uint32, bool) {
 
 func (s *Server) serveFederation(c *net.TCPConn, ip string, t byte, p []byte) {
 	if t == tFedHello2 {
-		s.servePeer2(c, ip, p)
+		if s.cfg.FederationMinVersion > fedVersion2 {
+			s.note("federation: refused a v2 peer (federation min version " + fmt.Sprint(s.cfg.FederationMinVersion) + ")")
+			sendError(c, errVersion)
+			return
+		}
+		s.servePeerIdentity(c, ip, p, fedVersion2, false)
 		return
 	}
-	s.servePeer1(c, ip, p)
-}
-
-func (s *Server) servePeer1(c *net.TCPConn, ip string, p []byte) {
-	if len(p) < 7+fedNonce || string(p[:4]) != fedMagic {
+	if len(p) < 6 || string(p[:4]) != fedMagic {
 		sendError(c, errBadReq)
 		return
 	}
-	if binary.LittleEndian.Uint16(p[4:]) != fedVersion {
+	v := int(binaryLE16(p[4:]))
+	if v != fedVersion3 {
+		// v1 (and anything else) is gone for good.
+		s.note(fmt.Sprintf("federation: refused MHGF v%d (v1 is gone; v2 needs -federation-min-version 2)", v))
 		sendError(c, errVersion)
 		return
 	}
-	if s.cfg.FederationToken == "" {
-		sendError(c, errFedAuth)
-		return
-	}
-	nl := int(p[6])
-	if len(p) < 7+nl+fedNonce {
-		sendError(c, errBadReq)
-		return
-	}
-	client := p[7+nl : 7+nl+fedNonce]
-	server := nonce()
-	if err := writeFrame(c, frame(tFedChallenge, server)); err != nil {
-		return
-	}
-	at, ap, err := readFrame(c, fedMaxFrame)
-	if err != nil || at != tFedAuth || len(ap) < 32 {
-		sendError(c, errFedAuth)
-		return
-	}
-	want := hmacSHA256([]byte(s.cfg.FederationToken), matchParts([]byte(fedAuthSalt), client, server))
-	if !hmac.Equal(ap[:32], want) {
-		sendError(c, errFedAuth)
-		return
-	}
-	if err := writeFrame(c, frame(tFedOK)); err != nil {
-		return
-	}
-	name := string(p[7 : 7+nl])
-	tag := name
-	if tag == "" {
-		tag = ip
-	}
-	if ep := parseHelloEndpoint(p, 7+nl+fedNonce); ep != "" {
-		s.autoAddInbound(Peer{Addr: normalizeEndpoint(ep, ip), Token: s.cfg.FederationToken, Name: tag})
-	}
-	s.vlog("federation: %s authenticated from %s", tag, ip)
-	s.serveRequests(c, ip, tag)
+	s.servePeerIdentity(c, ip, p, fedVersion3, false)
 }
 
-func (s *Server) servePeer2(c *net.TCPConn, ip string, p []byte) {
-	if len(p) < 4+2+1+32+1+fedNonce || string(p[:4]) != fedMagic {
+// servePeerIdentity runs CHALLENGE/AUTH for a HELLO3 (or, with min version 2, HELLO2) and then
+// hands the connection to the request loop.
+func (s *Server) servePeerIdentity(c net.Conn, ip string, p []byte, version int, control bool) {
+	h, err := parseHello(p, version)
+	if err != nil {
 		sendError(c, errBadReq)
 		return
 	}
-	if binary.LittleEndian.Uint16(p[4:]) != fedVersion2 {
+	if version != fedVersion3 && (version != fedVersion2 || s.cfg.FederationMinVersion > fedVersion2) {
 		sendError(c, errVersion)
 		return
 	}
-	il := int(p[6])
-	at := 7
-	if len(p) < at+il+32+1+fedNonce {
-		sendError(c, errBadReq)
+	if version == fedVersion3 && s.cfg.ControlAddr == "" {
+		// -control-addr empty means v3 is off entirely: this server runs v2 only.
+		sendError(c, errVersion)
 		return
 	}
-	peerID := string(p[at : at+il])
-	at += il
-	var peerPub [32]byte
-	copy(peerPub[:], p[at:at+32])
-	at += 32
-	nl := int(p[at])
-	at++
-	if len(p) < at+nl+fedNonce {
-		sendError(c, errBadReq)
-		return
-	}
-	peerName := string(p[at : at+nl])
-	at += nl
-	peerNonce := p[at : at+fedNonce]
-	if identityID(peerPub) != peerID {
+	if identityID(h.pub) != h.id {
 		sendError(c, errFedAuth)
 		return
 	}
@@ -559,49 +395,59 @@ func (s *Server) servePeer2(c *net.TCPConn, ip string, p []byte) {
 	s.mu.Unlock()
 	allowed := false
 	for _, a := range allow {
-		if a == "*" || a == peerID {
+		if a == "*" || a == h.id {
 			allowed = true
 			break
 		}
 	}
 	if !allowed {
-		s.note("federation: refused identity " + peerID + " (not in -federation-allow)")
+		s.note("federation: refused identity " + h.id + " (not in -federation-allow)")
 		sendError(c, errFedAuth)
 		return
 	}
 	serverNonce := nonce()
-	parts := auth2Parts(s.identity.Public[:], peerPub[:], peerNonce, serverNonce, s.identity.ID, peerID)
+	challengeType, authType := byte(tFedChallenge3), byte(tFedAuth3)
+	parts := auth3Parts(s.identity.Public[:], h.pub[:], h.nonce, serverNonce, s.identity.ID, h.id)
+	if version == fedVersion2 {
+		challengeType, authType = tFedChallenge2, tFedAuth2
+		parts = auth2Parts(s.identity.Public[:], h.pub[:], h.nonce, serverNonce, s.identity.ID, h.id)
+	}
 	challenge := []byte{byte(len(s.identity.ID))}
 	challenge = append(challenge, s.identity.ID...)
 	challenge = append(challenge, s.identity.Public[:]...)
 	challenge = append(challenge, serverNonce...)
 	challenge = append(challenge, s.identity.sign(parts...)...)
-	if err := writeFrame(c, frame(tFedChallenge2, challenge)); err != nil {
+	if err := writeFrame(c, frame(challengeType, challenge)); err != nil {
 		return
 	}
 	rt, ap, err := readFrame(c, fedMaxFrame)
-	if err != nil || rt != tFedAuth2 || len(ap) < 64 {
+	if err != nil || rt != authType || len(ap) < 64 {
 		sendError(c, errFedAuth)
 		return
 	}
-	parts = auth2Parts(s.identity.Public[:], peerPub[:], peerNonce, serverNonce, s.identity.ID, peerID)
-	if !verifyParts(peerPub, ap[:64], parts...) {
+	if !verifyParts(h.pub, ap[:64], parts...) {
 		sendError(c, errFedAuth)
 		return
 	}
 	if err := writeFrame(c, frame(tFedOK)); err != nil {
 		return
 	}
-	if ep := parseHelloEndpoint(p, at+fedNonce); ep != "" {
-		s.autoAddInbound(Peer{Addr: normalizeEndpoint(ep, ip), Name: peerName, Key: peerID})
+	s.learnPeerIdentity(h.id, h.pub, h.name, h.endpoint, h.control, ip)
+	endpoint, controlEndpoint := h.endpoint, h.control
+	if endpoint != "" {
+		endpoint = normalizeEndpoint(endpoint, ip)
 	}
-	if peerName != "" {
-		s.vlog("federation: %s (%s) authenticated from %s", peerName, peerID, ip)
+	if controlEndpoint != "" {
+		controlEndpoint = normalizeEndpoint(controlEndpoint, ip)
 	}
-	s.serveRequests(c, ip, peerID)
+	s.autoAddInbound(Peer{Addr: endpoint, Control: controlEndpoint, Name: h.name, Key: h.id, Pub: h.pub})
+	tag := h.id
+	s.setPeerVersionID(h.id, version)
+	s.vlog("federation: %s (%s) authenticated from %s as MHGF v%d", h.name, h.id, ip, version)
+	s.serveRequests(c, ip, tag, version, control)
 }
 
-func (s *Server) serveRequests(c *net.TCPConn, ip, peerTag string) {
+func (s *Server) serveRequests(c net.Conn, ip, peerTag string, version int, control bool) {
 	c.SetReadDeadline(time.Now().Add(s.cfg.HandshakeTime))
 	t, p, err := readFrame(c, fedMaxFrame)
 	if err != nil {
@@ -652,8 +498,8 @@ func (s *Server) serveRequests(c *net.TCPConn, ip, peerTag string) {
 		}
 		var room [16]byte
 		copy(room[:], p[:16])
-		payload := encodeHubs(s.fedLocalHubs(room))
-		writeFrame(c, frame(tFedHubs, payload))
+		t, payload := hubAnswer(version, s.fedLocalHubs(room))
+		writeFrame(c, frame(t, payload))
 	case tFedListExt:
 		if len(p) < 20 {
 			sendError(c, errBadReq)
@@ -683,9 +529,18 @@ func (s *Server) serveRequests(c *net.TCPConn, ip, peerTag string) {
 			path = append(path, string(p[at:at+l]))
 			at += l
 		}
-		payload := encodeHubsExt(s.listExtHubs(room, depth, path))
-		writeFrame(c, frame(tFedHubsExt, payload))
+		t, payload := hubExtAnswer(version, s.listExtHubs(room, depth, path))
+		writeFrame(c, frame(t, payload))
 	case tFedJoin:
+		if control {
+			sendError(c, errBadReq)
+			return
+		}
+		tc, ok := c.(*net.TCPConn)
+		if !ok {
+			sendError(c, errBadReq)
+			return
+		}
 		if len(p) < 27 {
 			sendError(c, errBadReq)
 			return
@@ -708,13 +563,22 @@ func (s *Server) serveRequests(c *net.TCPConn, ip, peerTag string) {
 		rh := s.fed.get(hubID)
 		s.mu.Unlock()
 		if local {
-			s.join(c, lp, room, hubID, code, true, s.peerIndexByTag(peerTag))
+			s.join(tc, lp, room, hubID, code, true, s.peerIndexByTag(peerTag))
 		} else if rh != nil {
-			s.federatedJoin(c, *rh, room, lp, code, rh.hops, true, s.peerIndexByTag(peerTag))
+			s.federatedJoin(tc, *rh, room, lp, code, rh.hops, true, s.peerIndexByTag(peerTag))
 		} else {
 			sendError(c, errNotFound)
 		}
 	case tFedJoinExt:
+		if control {
+			sendError(c, errBadReq)
+			return
+		}
+		tc, ok := c.(*net.TCPConn)
+		if !ok {
+			sendError(c, errBadReq)
+			return
+		}
 		if len(p) < 20+8+1+codeLen {
 			sendError(c, errBadReq)
 			return
@@ -744,7 +608,7 @@ func (s *Server) serveRequests(c *net.TCPConn, ip, peerTag string) {
 			code = p[at : at+codeLen]
 		}
 		if origin == s.identity.ID {
-			s.join(c, lp, room, hubID, code, true, s.peerIndexByTag(peerTag))
+			s.join(tc, lp, room, hubID, code, true, s.peerIndexByTag(peerTag))
 			return
 		}
 		if hops == 0 || hops > s.cfg.FederationTransitive {
@@ -769,7 +633,7 @@ func (s *Server) serveRequests(c *net.TCPConn, ip, peerTag string) {
 			}
 		}
 		if rh != nil {
-			s.federatedJoin(c, *rh, room, lp, code, hops-1, true, s.peerIndexByTag(peerTag))
+			s.federatedJoin(tc, *rh, room, lp, code, hops-1, true, s.peerIndexByTag(peerTag))
 		} else {
 			sendError(c, errNotFound)
 		}
@@ -784,7 +648,8 @@ func (s *Server) serveRequests(c *net.TCPConn, ip, peerTag string) {
 		}
 		var code [codeLen]byte
 		copy(code[:], p[:codeLen])
-		writeFrame(c, frame(tFedHubs, encodeHubs(s.fedLocalCode(code))))
+		t, payload := hubAnswer(version, s.fedLocalCode(code))
+		writeFrame(c, frame(t, payload))
 	case tFedPunchAsk, tFedPunchAskExt:
 		if len(p) < 12 {
 			sendError(c, errBadReq)
@@ -817,7 +682,11 @@ func (s *Server) serveRequests(c *net.TCPConn, ip, peerTag string) {
 			sendError(c, errBadReq)
 			return
 		}
-		writeFrame(c, frame(tFedPeers, encodePeerList(s.peerList(peerTag))))
+		if version >= fedVersion3 {
+			writeFrame(c, frame(tFedPeers3Sig, s.signedPeerList(peerTag)))
+		} else {
+			writeFrame(c, frame(tFedPeers, encodePeerList(s.peerList(peerTag))))
+		}
 	case tFedFindExt:
 		if len(p) < 10 {
 			sendError(c, errBadReq)
@@ -847,7 +716,8 @@ func (s *Server) serveRequests(c *net.TCPConn, ip, peerTag string) {
 			path = append(path, string(p[at:at+l]))
 			at += l
 		}
-		writeFrame(c, frame(tFedHubsExt, encodeHubsExt(s.findExtHubs(code, depth, path))))
+		t, payload := hubExtAnswer(version, s.findExtHubs(code, depth, path))
+		writeFrame(c, frame(t, payload))
 	default:
 		sendError(c, errBadReq)
 	}
@@ -1121,13 +991,13 @@ func (s *Server) fedLocalHubs(room [16]byte) []remoteHub {
 		if h.room != room || !set.serves(h.proto) {
 			continue
 		}
-		out = append(out, remoteHub{id: h.id, proto: h.proto, code: h.code, info: h.info,
+		out = append(out, remoteHub{id: h.id, proto: h.proto, code: h.code, info: h.info, room: room,
 			origin: s.identity.ID})
 		if len(out) >= fedHubsMax {
 			break
 		}
 	}
-	return out
+	return s.signHubAds(out)
 }
 
 func (s *Server) fedLocalCode(code [codeLen]byte) []remoteHub {
@@ -1137,7 +1007,8 @@ func (s *Server) fedLocalCode(code [codeLen]byte) []remoteHub {
 	if h == nil || !s.Settings().serves(h.proto) {
 		return nil
 	}
-	return []remoteHub{{id: h.id, proto: h.proto, code: h.code, info: h.info, origin: s.identity.ID}}
+	return s.signHubAds([]remoteHub{{id: h.id, proto: h.proto, code: h.code, info: h.info, room: h.room,
+		origin: s.identity.ID}})
 }
 
 // ---- client side: LIST / FIND / JOIN ---------------------------------------
@@ -1316,14 +1187,12 @@ func extTimeout(depth uint8) time.Duration {
 }
 
 func (s *Server) listPeer(p *peerState, room [16]byte, name string) ([]remoteHub, error) {
-	c, err := dialPeer(p, fedTimeout)
+	c, version, err := s.openFed(p, fedTimeout, true)
 	if err != nil {
 		return nil, err
 	}
 	defer c.Close()
-	if err := s.handshake(c, p, fedTimeout); err != nil {
-		return nil, err
-	}
+	c.SetDeadline(time.Now().Add(fedTimeout))
 	req := append(append([]byte{}, room[:]...), 0, 0)
 	binary.LittleEndian.PutUint16(req[16:], 4)
 	if err := writeFrame(c, frame(tFedList, req)); err != nil {
@@ -1336,21 +1205,16 @@ func (s *Server) listPeer(p *peerState, room [16]byte, name string) ([]remoteHub
 	if t == tError && len(payload) >= 4 {
 		return nil, remoteCode(binary.LittleEndian.Uint32(payload))
 	}
-	if t != tFedHubs {
-		return nil, errors.New("not a federation hubs answer")
-	}
-	return parseHubs(payload), nil
+	return decodeHubAnswer(version, t, payload)
 }
 
 func (s *Server) findPeer(p *peerState, code [codeLen]byte, name string) ([]remoteHub, error) {
-	c, err := dialPeer(p, fedTimeout)
+	c, version, err := s.openFed(p, fedTimeout, true)
 	if err != nil {
 		return nil, err
 	}
 	defer c.Close()
-	if err := s.handshake(c, p, fedTimeout); err != nil {
-		return nil, err
-	}
+	c.SetDeadline(time.Now().Add(fedTimeout))
 	if err := writeFrame(c, frame(tFedFind, code[:])); err != nil {
 		return nil, err
 	}
@@ -1361,22 +1225,17 @@ func (s *Server) findPeer(p *peerState, code [codeLen]byte, name string) ([]remo
 	if t == tError && len(payload) >= 4 {
 		return nil, remoteCode(binary.LittleEndian.Uint32(payload))
 	}
-	if t != tFedHubs {
-		return nil, errors.New("not a federation hubs answer")
-	}
-	return parseHubs(payload), nil
+	return decodeHubAnswer(version, t, payload)
 }
 
 func (s *Server) listExt(p *peerState, room [16]byte, depth uint8, path []string, name string) ([]remoteHub, error) {
 	timeout := extTimeout(depth) + 300*time.Millisecond
-	c, err := dialPeer(p, timeout)
+	c, version, err := s.openFed(p, timeout, true)
 	if err != nil {
 		return nil, err
 	}
 	defer c.Close()
-	if err := s.handshake(c, p, timeout); err != nil {
-		return nil, err
-	}
+	c.SetDeadline(time.Now().Add(timeout))
 	req := append([]byte{}, room[:]...)
 	req = binary.LittleEndian.AppendUint16(req, 4)
 	req = append(req, depth, byte(min(len(path), 255)))
@@ -1405,11 +1264,11 @@ func (s *Server) listExt(p *peerState, room [16]byte, depth uint8, path []string
 		}
 		return nil, remoteCode(code)
 	}
-	if t != tFedHubsExt {
-		return nil, errors.New("not an extended hubs answer")
+	hubs, err := decodeHubExtAnswer(version, t, payload)
+	if err != nil {
+		return nil, err
 	}
 	tag := s.peerTag(p)
-	hubs := parseHubsExt(payload)
 	for i := range hubs {
 		if hubs[i].origin == "" {
 			hubs[i].origin = tag
@@ -1421,14 +1280,12 @@ func (s *Server) listExt(p *peerState, room [16]byte, depth uint8, path []string
 
 func (s *Server) findExt(p *peerState, code [codeLen]byte, depth uint8, path []string, name string) ([]remoteHub, error) {
 	timeout := extTimeout(depth) + 300*time.Millisecond
-	c, err := dialPeer(p, timeout)
+	c, version, err := s.openFed(p, timeout, true)
 	if err != nil {
 		return nil, err
 	}
 	defer c.Close()
-	if err := s.handshake(c, p, timeout); err != nil {
-		return nil, err
-	}
+	c.SetDeadline(time.Now().Add(timeout))
 	req := append([]byte{}, code[:]...)
 	req = append(req, depth, byte(min(len(path), 255)))
 	for i, x := range path {
@@ -1456,11 +1313,11 @@ func (s *Server) findExt(p *peerState, code [codeLen]byte, depth uint8, path []s
 		}
 		return nil, remoteCode(e)
 	}
-	if t != tFedHubsExt {
-		return nil, errors.New("not an extended find answer")
+	hubs, err := decodeHubExtAnswer(version, t, payload)
+	if err != nil {
+		return nil, err
 	}
 	tag := s.peerTag(p)
-	hubs := parseHubsExt(payload)
 	for i := range hubs {
 		if hubs[i].origin == "" {
 			hubs[i].origin = tag
@@ -1485,8 +1342,10 @@ func (s *Server) listExtHubs(room [16]byte, depth uint8, path []string) []remote
 		depth = maxDepth
 	}
 	s.mu.Lock()
-	peers := make([]*peerState, len(s.fed.peers))
-	copy(peers, s.fed.peers)
+	peers := make([]peerState, len(s.fed.peers))
+	for i, p0 := range s.fed.peers {
+		peers[i] = *p0
+	}
 	avoid := map[uint64]bool{}
 	for id := range s.hubs {
 		avoid[id] = true
@@ -1503,14 +1362,14 @@ func (s *Server) listExtHubs(room [16]byte, depth uint8, path []string) []remote
 		err  error
 	}
 	ch := make(chan result, len(peers))
-	for idx, p0 := range peers {
-		p := *p0
+	for idx := range peers {
+		p := &peers[idx]
 		if p.name == s.identity.ID {
 			continue
 		}
 		skip := false
 		for _, x := range path {
-			if x == s.peerTag(&p) {
+			if x == s.peerTag(p) {
 				skip = true
 			}
 		}
@@ -1520,7 +1379,7 @@ func (s *Server) listExtHubs(room [16]byte, depth uint8, path []string) []remote
 		go func(idx int, p *peerState) {
 			hubs, err := s.listExt(p, room, depth-1, nextPath, name)
 			ch <- result{idx: idx, hubs: hubs, err: err}
-		}(idx, &p)
+		}(idx, p)
 	}
 	deadline := time.NewTimer(extTimeout(depth) - 300*time.Millisecond)
 	defer deadline.Stop()
@@ -1578,8 +1437,10 @@ func (s *Server) findExtHubs(code [codeLen]byte, depth uint8, path []string) []r
 		depth = maxDepth
 	}
 	s.mu.Lock()
-	peers := make([]*peerState, len(s.fed.peers))
-	copy(peers, s.fed.peers)
+	peers := make([]peerState, len(s.fed.peers))
+	for i, p0 := range s.fed.peers {
+		peers[i] = *p0
+	}
 	avoid := map[uint64]bool{}
 	for id := range s.hubs {
 		avoid[id] = true
@@ -1596,11 +1457,11 @@ func (s *Server) findExtHubs(code [codeLen]byte, depth uint8, path []string) []r
 		err  error
 	}
 	ch := make(chan result, len(peers))
-	for idx, p0 := range peers {
-		p := *p0
+	for idx := range peers {
+		p := &peers[idx]
 		skip := false
 		for _, x := range path {
-			if x == s.peerTag(&p) {
+			if x == s.peerTag(p) {
 				skip = true
 			}
 		}
@@ -1610,7 +1471,7 @@ func (s *Server) findExtHubs(code [codeLen]byte, depth uint8, path []string) []r
 		go func(idx int, p *peerState) {
 			hubs, err := s.findExt(p, code, depth-1, nextPath, name)
 			ch <- result{idx: idx, hubs: hubs, err: err}
-		}(idx, &p)
+		}(idx, p)
 	}
 	deadline := time.NewTimer(extTimeout(depth) - 300*time.Millisecond)
 	defer deadline.Stop()
@@ -1656,15 +1517,16 @@ func (s *Server) findExtHubs(code [codeLen]byte, depth uint8, path []string) []r
 // ---- proxied joins ---------------------------------------------------------
 
 func (s *Server) joinPeer(p *peerState, room [16]byte, linkProto uint16, hub uint64, code []byte, timeout time.Duration) (*net.TCPConn, uint32, uint64, error) {
-	c, err := dialPeer(p, fedTimeout)
+	c, _, err := s.openFed(p, fedTimeout, false)
 	if err != nil {
 		return nil, 0, 0, err
 	}
-	if err := s.handshake(c, p, fedTimeout); err != nil {
+	tc, ok := c.(*net.TCPConn)
+	if !ok {
 		c.Close()
-		return nil, 0, 0, err
+		return nil, 0, 0, errors.New("federated join needs the plaintext game port")
 	}
-	c.SetReadDeadline(time.Now().Add(timeout))
+	tc.SetReadDeadline(time.Now().Add(timeout))
 	has := byte(0)
 	var code8 [codeLen]byte
 	if code != nil {
@@ -1676,37 +1538,38 @@ func (s *Server) joinPeer(p *peerState, room [16]byte, linkProto uint16, hub uin
 	req = binary.LittleEndian.AppendUint64(req, hub)
 	req = append(req, has)
 	req = append(req, code8[:]...)
-	if err := writeFrame(c, frame(tFedJoin, req)); err != nil {
-		c.Close()
+	if err := writeFrame(tc, frame(tFedJoin, req)); err != nil {
+		tc.Close()
 		return nil, 0, 0, err
 	}
-	t, payload, err := readFrame(c, fedMaxFrame)
+	t, payload, err := readFrame(tc, fedMaxFrame)
 	if err != nil {
-		c.Close()
+		tc.Close()
 		return nil, 0, 0, err
 	}
 	if t == tError && len(payload) >= 4 {
-		c.Close()
+		tc.Close()
 		return nil, 0, 0, remoteCode(binary.LittleEndian.Uint32(payload))
 	}
 	if t != tSpliced || len(payload) < 12 {
-		c.Close()
+		tc.Close()
 		return nil, 0, 0, errors.New("not a federation spliced answer")
 	}
-	c.SetDeadline(time.Time{})
-	return c, binary.LittleEndian.Uint32(payload), binary.LittleEndian.Uint64(payload[4:]), nil
+	tc.SetDeadline(time.Time{})
+	return tc, binary.LittleEndian.Uint32(payload), binary.LittleEndian.Uint64(payload[4:]), nil
 }
 
 func (s *Server) joinExtPeer(p *peerState, room [16]byte, linkProto uint16, origin string, hub uint64, code []byte, hops uint8, timeout time.Duration) (*net.TCPConn, uint32, uint64, error) {
-	c, err := dialPeer(p, timeout)
+	c, _, err := s.openFed(p, timeout, false)
 	if err != nil {
 		return nil, 0, 0, err
 	}
-	if err := s.handshake(c, p, timeout); err != nil {
+	tc, ok := c.(*net.TCPConn)
+	if !ok {
 		c.Close()
-		return nil, 0, 0, err
+		return nil, 0, 0, errors.New("federated join needs the plaintext game port")
 	}
-	c.SetReadDeadline(time.Now().Add(timeout))
+	tc.SetReadDeadline(time.Now().Add(timeout))
 	ob := []byte(origin)
 	if len(ob) > 255 {
 		ob = ob[:255]
@@ -1724,25 +1587,25 @@ func (s *Server) joinExtPeer(p *peerState, room [16]byte, linkProto uint16, orig
 	req = binary.LittleEndian.AppendUint64(req, hub)
 	req = append(req, has)
 	req = append(req, code8[:]...)
-	if err := writeFrame(c, frame(tFedJoinExt, req)); err != nil {
-		c.Close()
+	if err := writeFrame(tc, frame(tFedJoinExt, req)); err != nil {
+		tc.Close()
 		return nil, 0, 0, err
 	}
-	t, payload, err := readFrame(c, fedMaxFrame)
+	t, payload, err := readFrame(tc, fedMaxFrame)
 	if err != nil {
-		c.Close()
+		tc.Close()
 		return nil, 0, 0, err
 	}
 	if t == tError && len(payload) >= 4 {
-		c.Close()
+		tc.Close()
 		return nil, 0, 0, remoteCode(binary.LittleEndian.Uint32(payload))
 	}
 	if t != tSpliced || len(payload) < 12 {
-		c.Close()
+		tc.Close()
 		return nil, 0, 0, errors.New("join_ext: no spliced answer")
 	}
-	c.SetDeadline(time.Time{})
-	return c, binary.LittleEndian.Uint32(payload), binary.LittleEndian.Uint64(payload[4:]), nil
+	tc.SetDeadline(time.Time{})
+	return tc, binary.LittleEndian.Uint32(payload), binary.LittleEndian.Uint64(payload[4:]), nil
 }
 
 func (s *Server) federatedJoin(c *net.TCPConn, hub remoteHub, room [16]byte, linkProto uint16, code []byte, budget uint8, fedPlayer bool, srcPeer int) {
@@ -2032,7 +1895,7 @@ func (s *Server) forwardRemoteLocked(u presenceUpdate, source string) {
 	}
 }
 
-func (s *Server) presenceSession(c *net.TCPConn, gen uint64, ext bool, depth uint8, requester, peerTag string) {
+func (s *Server) presenceSession(c net.Conn, gen uint64, ext bool, depth uint8, requester, peerTag string) {
 	c.SetReadDeadline(time.Now().Add(120 * time.Second))
 	sub := &presenceSub{ext: ext, depth: depth, requester: requester, sourceTag: peerTag,
 		ch: make(chan presenceUpdate, 1024)}
@@ -2234,12 +2097,8 @@ func (s *Server) presenceLink(idx int) {
 
 func (s *Server) runPresence(p *peerState) error {
 	ext := true
-	c, err := dialPeer(p, fedTimeout)
+	c, _, err := s.openFed(p, fedTimeout, true)
 	if err != nil {
-		return err
-	}
-	if err := s.handshake(c, p, fedTimeout); err != nil {
-		c.Close()
 		return err
 	}
 	c.SetDeadline(time.Time{})
@@ -2262,12 +2121,8 @@ func (s *Server) runPresence(p *peerState) error {
 			ext = false
 			c.Close()
 			var err2 error
-			c, err2 = dialPeer(p, fedTimeout)
+			c, _, err2 = s.openFed(p, fedTimeout, true)
 			if err2 != nil {
-				return err2
-			}
-			if err2 = s.handshake(c, p, fedTimeout); err2 != nil {
-				c.Close()
 				return err2
 			}
 			c.SetDeadline(time.Time{})
@@ -2443,58 +2298,66 @@ func candidateAddr(endpoint string, from *net.UDPAddr) string {
 }
 
 type wellKnownDoc struct {
-	ServerID string `json:"server_id"`
-	Endpoint string `json:"endpoint"`
-	Versions []int  `json:"versions"`
-	Keys     []struct {
+	ServerID        string `json:"server_id"`
+	Endpoint        string `json:"endpoint"`
+	ControlEndpoint string `json:"control_endpoint"`
+	Versions        []int  `json:"versions"`
+	Keys            []struct {
 		KeyID     string `json:"key_id"`
 		PublicKey string `json:"public_key"`
 	} `json:"keys"`
 	Capabilities []string `json:"capabilities"`
 }
 
-func fetchWellKnown(url string) (string, string, [32]byte, error) {
+func fetchWellKnown(url string) (string, string, string, [32]byte, error) {
 	var pub [32]byte
 	if !strings.HasPrefix(url, "http://") {
-		return "", "", pub, errors.New("only http:// well-known URLs are supported (put TLS in front)")
+		return "", "", "", pub, errors.New("only http:// well-known URLs are supported (put TLS in front)")
 	}
 	u := strings.TrimRight(url, "/") + "/.well-known/mhgu-federation"
 	client := &http.Client{Timeout: 3 * time.Second}
 	resp, err := client.Get(u)
 	if err != nil {
-		return "", "", pub, err
+		return "", "", "", pub, err
 	}
 	defer resp.Body.Close()
 	body, err := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
 	if err != nil {
-		return "", "", pub, err
+		return "", "", "", pub, err
 	}
 	var doc wellKnownDoc
 	if err := json.Unmarshal(body, &doc); err != nil {
-		return "", "", pub, fmt.Errorf("well-known: %v", err)
+		return "", "", "", pub, fmt.Errorf("well-known: %v", err)
 	}
 	if doc.ServerID == "" || doc.Endpoint == "" || len(doc.Keys) == 0 {
-		return "", "", pub, errors.New("well-known: missing server_id, endpoint or key")
+		return "", "", "", pub, errors.New("well-known: missing server_id, endpoint or key")
 	}
 	raw, ok := unhex(doc.Keys[0].PublicKey)
 	if !ok || len(raw) != 32 {
-		return "", "", pub, errors.New("well-known: public_key is not 32 bytes of hex")
+		return "", "", "", pub, errors.New("well-known: public_key is not 32 bytes of hex")
 	}
 	copy(pub[:], raw)
-	return doc.ServerID, doc.Endpoint, pub, nil
+	return doc.ServerID, doc.Endpoint, doc.ControlEndpoint, pub, nil
 }
 
 func (s *Server) wellKnown() string {
 	endpoint := s.cfg.Advertise
 	if endpoint == "" {
-		if strings.HasPrefix(s.cfg.Addr, ":") {
+		if s.ln != nil {
+			endpoint = s.Addr().String()
+		} else if strings.HasPrefix(s.cfg.Addr, ":") {
 			endpoint = "127.0.0.1" + s.cfg.Addr
 		} else {
 			endpoint = s.cfg.Addr
 		}
 	}
-	doc := wellKnownDoc{ServerID: s.identity.ID, Endpoint: endpoint, Versions: []int{2, 1},
-		Capabilities: []string{"list", "find", "join", "identity"}}
+	versions := []int{3, 2}
+	if s.controlLn == nil {
+		versions = []int{2}
+	}
+	doc := wellKnownDoc{ServerID: s.identity.ID, Endpoint: endpoint, Versions: versions,
+		ControlEndpoint: s.advertisedControlEndpoint(),
+		Capabilities:    []string{"list", "find", "join", "identity", "tls-control", "signed-ads", "peers3"}}
 	doc.Keys = append(doc.Keys, struct {
 		KeyID     string `json:"key_id"`
 		PublicKey string `json:"public_key"`
@@ -2541,9 +2404,15 @@ func loadFederationState(cfg *Config) {
 				continue
 			}
 			addr := fields[2]
+			nameAt := 3
+			control := ""
+			if len(fields) > 3 && strings.HasPrefix(fields[3], "control:") {
+				control = strings.TrimPrefix(fields[3], "control:")
+				nameAt = 4
+			}
 			name := ""
-			if len(fields) > 3 {
-				name = strings.Join(fields[3:], " ")
+			if len(fields) > nameAt {
+				name = strings.Join(fields[nameAt:], " ")
 			}
 			exists := false
 			for _, p := range cfg.Federate {
@@ -2552,7 +2421,7 @@ func loadFederationState(cfg *Config) {
 				}
 			}
 			if !exists {
-				cfg.Federate = append(cfg.Federate, Peer{Addr: addr, Name: name, Key: fields[1]})
+				cfg.Federate = append(cfg.Federate, Peer{Addr: addr, Name: name, Key: fields[1], Control: control})
 			}
 		}
 	}
@@ -2576,7 +2445,11 @@ func saveFederationState(cfg Config) error {
 	for _, p := range cfg.Federate {
 		if strings.HasPrefix(p.Key, fedIDPrefix) && !peers[p.Key] {
 			peers[p.Key] = true
-			out.WriteString("peer " + p.Key + " " + p.Addr + " " + p.Name + "\n")
+			control := ""
+			if p.Control != "" {
+				control = " control:" + p.Control
+			}
+			out.WriteString("peer " + p.Key + " " + p.Addr + control + " " + p.Name + "\n")
 		}
 	}
 	tmp := cfg.FederationState + ".new"
@@ -2621,12 +2494,16 @@ func (s *Server) approveCandidate(id string) error {
 }
 
 type peerView struct {
-	Name   string
-	Addr   string
-	Online bool
-	RTTMS  uint64
-	Hubs   int
-	Error  string
+	Name     string
+	Addr     string
+	Control  string
+	Version  int
+	Degraded bool
+	Signed   bool
+	Online   bool
+	RTTMS    uint64
+	Hubs     int
+	Error    string
 }
 
 func (s *Server) peerViews() []peerView {
@@ -2634,8 +2511,14 @@ func (s *Server) peerViews() []peerView {
 	defer s.mu.Unlock()
 	var out []peerView
 	for _, p := range s.fed.peers {
-		out = append(out, peerView{Name: p.name, Addr: p.cfg.Addr, Online: p.lastErr == "" && !p.lastOK.IsZero(),
-			RTTMS: p.rttMS, Hubs: p.hubs, Error: p.lastErr})
+		control := p.control
+		if control == "" {
+			control = p.cfg.Control
+		}
+		out = append(out, peerView{Name: p.name, Addr: p.cfg.Addr, Control: control,
+			Version: p.version, Degraded: p.degraded, Signed: p.havePub,
+			Online: p.lastErr == "" && !p.lastOK.IsZero(),
+			RTTMS:  p.rttMS, Hubs: p.hubs, Error: p.lastErr})
 	}
 	return out
 }
@@ -2793,33 +2676,30 @@ func (s *Server) startLocalPunch(key bridgeKey, localPair uint32, localSecret ui
 	}
 	remote := cloneUDP(st.remoteAddr)
 	dkey := st.dkey
+	peerIdx := st.peer
 	ext := hops > 0
 	// In a chain the origin host server chooses the key: the player side waits for its address.
 	needAddr := st.remoteAsked && st.sentAddr != localAddr.String() && (!ext || dkey != 0)
 	needAsk := !st.remoteAsked
 	s.mu.Unlock()
 	if needAddr {
-		go s.sendPunchAddr(st.peer, key, localAddr, dkey, ext, hops, hops)
+		go s.sendPunchAddr(peerIdx, key, localAddr, dkey, ext, hops, hops)
 	}
 	if remote != nil {
 		s.sendDirectAnswer(localPair, localSecret, localAddr, remote, dkey)
 	}
 	if needAsk {
-		go s.sendPunchAsk(st.peer, key, ext, hops, hops)
+		go s.sendPunchAsk(peerIdx, key, ext, hops, hops)
 	}
 }
 
-func (s *Server) fedPunchConnect(peer int) (*net.TCPConn, error) {
+func (s *Server) fedPunchConnect(peer int) (net.Conn, error) {
 	p, err := s.peerSnapshot(peer)
 	if err != nil {
 		return nil, err
 	}
-	c, err := dialPeer(p, fedTimeout)
+	c, _, err := s.openFed(p, fedTimeout, true)
 	if err != nil {
-		return nil, err
-	}
-	if err := s.handshake(c, p, fedTimeout); err != nil {
-		c.Close()
 		return nil, err
 	}
 	return c, nil
@@ -2895,7 +2775,7 @@ func parsePunchAddr(p []byte) (*net.UDPAddr, uint64, bool) {
 		binary.LittleEndian.Uint64(p[18:26]), true
 }
 
-func (s *Server) servePunchAsk(c *net.TCPConn, peerTag string, key bridgeKey, ext bool, hops, back uint8) {
+func (s *Server) servePunchAsk(c net.Conn, peerTag string, key bridgeKey, ext bool, hops, back uint8) {
 	hit, ok := func() (punchHit, bool) {
 		s.mu.Lock()
 		defer s.mu.Unlock()
@@ -2949,7 +2829,7 @@ func (s *Server) servePunchAsk(c *net.TCPConn, peerTag string, key bridgeKey, ex
 	writeFrame(c, frame(tFedOK))
 }
 
-func (s *Server) writePunchAddr(c *net.TCPConn, key bridgeKey, addr *net.UDPAddr, dkey uint64, ext bool, hops, back uint8) {
+func (s *Server) writePunchAddr(c net.Conn, key bridgeKey, addr *net.UDPAddr, dkey uint64, ext bool, hops, back uint8) {
 	payload := binary.LittleEndian.AppendUint32(nil, key.pair)
 	payload = binary.LittleEndian.AppendUint64(payload, key.secret)
 	payload = append(payload, addr.IP.To4()...)
@@ -2963,7 +2843,7 @@ func (s *Server) writePunchAddr(c *net.TCPConn, key bridgeKey, addr *net.UDPAddr
 	writeFrame(c, frame(typ, payload))
 }
 
-func (s *Server) servePunchAddr(c *net.TCPConn, peerTag string, key bridgeKey, addr *net.UDPAddr, dkey uint64, ext bool, hops, back uint8) {
+func (s *Server) servePunchAddr(c net.Conn, peerTag string, key bridgeKey, addr *net.UDPAddr, dkey uint64, ext bool, hops, back uint8) {
 	hit, ok := func() (punchHit, bool) {
 		s.mu.Lock()
 		defer s.mu.Unlock()
@@ -3197,7 +3077,11 @@ func (s *Server) peerList(except string) []Peer {
 		if addr == "" {
 			continue
 		}
-		out = append(out, Peer{Addr: addr, Token: "", Name: p.name, Key: p.cfg.Key})
+		control := p.control
+		if control == "" {
+			control = p.cfg.Control
+		}
+		out = append(out, Peer{Addr: addr, Name: p.name, Key: p.cfg.Key, Control: control})
 	}
 	return out
 }
@@ -3207,14 +3091,12 @@ func (s *Server) requestPeerList(idx int) ([]Peer, error) {
 	if err != nil {
 		return nil, err
 	}
-	c, err := dialPeer(p, fedTimeout)
+	c, version, err := s.openFed(p, fedTimeout, true)
 	if err != nil {
 		return nil, err
 	}
 	defer c.Close()
-	if err := s.handshake(c, p, fedTimeout); err != nil {
-		return nil, err
-	}
+	c.SetDeadline(time.Now().Add(fedTimeout))
 	if err := writeFrame(c, frame(tFedPeers)); err != nil {
 		return nil, err
 	}
@@ -3224,6 +3106,26 @@ func (s *Server) requestPeerList(idx int) ([]Peer, error) {
 	}
 	if t == tError && len(payload) >= 4 {
 		return nil, remoteCode(binary.LittleEndian.Uint32(payload))
+	}
+	if version >= fedVersion3 {
+		if t != tFedPeers3Sig {
+			return nil, errors.New("not a signed peer list answer")
+		}
+		signer, ads, err := parsePeersSigned(payload)
+		if err != nil {
+			return nil, err
+		}
+		if p.cfg.Key != "" && signer != p.cfg.Key {
+			return nil, errors.New("peer list signed by another server")
+		}
+		var out []Peer
+		for _, a := range ads {
+			if a.id == s.identity.ID {
+				continue
+			}
+			out = append(out, Peer{Addr: a.addr, Control: a.control, Name: a.name, Key: a.id, Pub: a.pub})
+		}
+		return out, nil
 	}
 	if t != tFedPeers {
 		return nil, errors.New("not a peer list answer")
@@ -3266,10 +3168,15 @@ func (s *Server) gossipOnce() {
 		if p.Addr == "" || p.Key == selfID || p.Addr == s.Addr().String() {
 			continue
 		}
-		if p.Key != "" {
-			s.fed.candidates[p.Key] = &candidate{id: p.Key, name: p.Name, addr: p.Addr,
-				seen: time.Now(), configured: s.hasPeerLocked(p.Key, p.Addr)}
+		if !strings.HasPrefix(p.Key, fedIDPrefix) {
+			continue // v3 introductions are always identities
 		}
+		cfgCandidate := candidate{id: p.Key, name: p.Name, addr: p.Addr, seen: time.Now(),
+			configured: s.hasPeerLocked(p.Key, p.Addr)}
+		if p.Pub != ([32]byte{}) && identityID(p.Pub) == p.Key {
+			cfgCandidate.public = p.Pub
+		}
+		s.fed.candidates[p.Key] = &cfgCandidate
 		if !s.cfg.FederationAuto {
 			continue
 		}
@@ -3279,26 +3186,14 @@ func (s *Server) gossipOnce() {
 		if s.hasPeerLocked(p.Key, p.Addr) {
 			continue
 		}
-		if p.Key != "" {
-			if strings.HasPrefix(p.Key, fedIDPrefix) {
-				found := false
-				for _, a := range s.cfg.FederationAllow {
-					if a == p.Key {
-						found = true
-					}
-				}
-				if !found {
-					s.cfg.FederationAllow = append(s.cfg.FederationAllow, p.Key)
-				}
-			} else {
-				p.Key = ""
+		found := false
+		for _, a := range s.cfg.FederationAllow {
+			if a == p.Key {
+				found = true
 			}
 		}
-		if p.Key == "" {
-			if s.cfg.FederationToken == "" {
-				continue
-			}
-			p.Token = s.cfg.FederationToken
+		if !found {
+			s.cfg.FederationAllow = append(s.cfg.FederationAllow, p.Key)
 		}
 		if p.Name == "" {
 			p.Name = p.Addr
@@ -3307,7 +3202,11 @@ func (s *Server) gossipOnce() {
 		if s.fed.candidates[p.Key] != nil {
 			s.fed.candidates[p.Key].configured = true
 		}
-		s.fed.peers = append(s.fed.peers, &peerState{cfg: p, name: p.Name, addr: p.Addr})
+		ps := &peerState{cfg: p, name: p.Name, addr: p.Addr, control: p.Control}
+		if p.Pub != ([32]byte{}) && identityID(p.Pub) == p.Key {
+			ps.public, ps.havePub = p.Pub, true
+		}
+		s.fed.peers = append(s.fed.peers, ps)
 		added = true
 		s.note("federation: auto-added peer " + p.Name + " at " + p.Addr)
 	}
@@ -3347,19 +3246,6 @@ func (s *Server) advertisedEndpoint() string {
 	return ""
 }
 
-// parseHelloEndpoint reads the optional u8 len + endpoint after a HELLO's nonce.
-func parseHelloEndpoint(p []byte, at int) string {
-	if at >= len(p) {
-		return ""
-	}
-	n := int(p[at])
-	at++
-	if at+n > len(p) {
-		return ""
-	}
-	return string(p[at : at+n])
-}
-
 func normalizeEndpoint(endpoint, fromIP string) string {
 	host, port, err := net.SplitHostPort(endpoint)
 	if err != nil {
@@ -3375,7 +3261,7 @@ func normalizeEndpoint(endpoint, fromIP string) string {
 // autoAddInbound adds a server that authenticated with us and advertised its endpoint. This is
 // what lets a single seed build a mesh: the seed allows identities and learns members on connect.
 func (s *Server) autoAddInbound(p Peer) {
-	if !s.cfg.FederationAuto || p.Addr == "" {
+	if !s.cfg.FederationAuto || p.Addr == "" || !strings.HasPrefix(p.Key, fedIDPrefix) {
 		return
 	}
 	s.mu.Lock()
@@ -3384,31 +3270,24 @@ func (s *Server) autoAddInbound(p Peer) {
 		s.mu.Unlock()
 		return
 	}
-	if p.Key != "" && !strings.HasPrefix(p.Key, fedIDPrefix) {
-		p.Key = ""
-	}
-	if p.Key == "" && s.cfg.FederationToken == "" {
-		s.mu.Unlock()
-		return
-	}
 	if p.Name == "" {
 		p.Name = p.Addr
 	}
-	if p.Key != "" {
-		found := false
-		for _, a := range s.cfg.FederationAllow {
-			if a == p.Key {
-				found = true
-			}
+	found := false
+	for _, a := range s.cfg.FederationAllow {
+		if a == p.Key {
+			found = true
 		}
-		if !found {
-			s.cfg.FederationAllow = append(s.cfg.FederationAllow, p.Key)
-		}
-	} else {
-		p.Token = s.cfg.FederationToken
+	}
+	if !found {
+		s.cfg.FederationAllow = append(s.cfg.FederationAllow, p.Key)
 	}
 	s.cfg.Federate = append(s.cfg.Federate, p)
-	s.fed.peers = append(s.fed.peers, &peerState{cfg: p, name: p.Name, addr: p.Addr})
+	ps := &peerState{cfg: p, name: p.Name, addr: p.Addr, control: p.Control}
+	if p.Pub != ([32]byte{}) && identityID(p.Pub) == p.Key {
+		ps.public, ps.havePub = p.Pub, true
+	}
+	s.fed.peers = append(s.fed.peers, ps)
 	s.note("federation: auto-added inbound peer " + p.Name + " at " + p.Addr)
 	cfg := s.cfg
 	s.mu.Unlock()

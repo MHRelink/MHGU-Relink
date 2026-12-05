@@ -43,6 +43,7 @@ import (
 	"bytes"
 	"crypto/rand"
 	"crypto/sha256"
+	"crypto/tls"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -180,8 +181,9 @@ type Config struct {
 	Key                  string // serve only this matchmaking key's room (empty: any)
 	PresenceTTL          time.Duration
 	Federate             []Peer
-	FederationToken      string
 	FederationName       string
+	ControlAddr          string // TLS 1.3 control listener (empty: v3 disabled, v2 only)
+	FederationMinVersion int    // 3: only v3; 2: also accept v2 peers
 	IdentityFile         string
 	Advertise            string
 	FederationAllow      []string
@@ -200,6 +202,7 @@ func DefaultConfig() Config {
 		PingEvery: 15 * time.Second, MaxProto: 100, LinkPoolLow: 3, LinkPoolHigh: 4, SeparatePhones: true,
 		Web: ":39511", PresenceTTL: presenceTTL, IdentityFile: "mhgu-hub.identity",
 		FederationState: "mhgu-hub.federation", FederationPresence: true, FederationAutoMax: 64,
+		ControlAddr: ":39514", FederationMinVersion: 3,
 	}
 }
 
@@ -263,10 +266,13 @@ type Server struct {
 	online  map[[friendLen]byte]*presence
 	// who lists whom, the other way around: listedBy[b][a] = since when a (online) lists b. A listing not returned
 	// is a friend request to b.
-	listedBy map[[friendLen]byte]map[[friendLen]byte]time.Time
-	conns    int
-	ln       *net.TCPListener
-	udp      *net.UDPConn
+	listedBy  map[[friendLen]byte]map[[friendLen]byte]time.Time
+	conns     int
+	ln        *net.TCPListener
+	udp       *net.UDPConn
+	controlLn *net.TCPListener
+	tlsServer *tls.Config
+	tlsClient *tls.Config
 	// the live settings (Apply): cfg.MinProto, cfg.MaxProto, cfg.LinkPool* and cfg.SeparatePhones are only their
 	// first values
 	minProto atomic.Uint32
@@ -302,6 +308,9 @@ func NewServer(cfg Config) *Server {
 	s.pool.Store(uint32(cfg.LinkPoolLow) | uint32(cfg.LinkPoolHigh)<<16)
 	s.separate.Store(cfg.SeparatePhones)
 	s.identity, s.initErr = loadIdentity(cfg.IdentityFile)
+	if s.initErr == nil {
+		s.initErr = s.newControlTLS()
+	}
 	s.fed = newFedState(s.identity)
 	for _, p := range cfg.Federate {
 		s.addPeer(p)
@@ -481,6 +490,19 @@ func (s *Server) Listen() error {
 		s.ln.Close()
 		return err
 	}
+	if s.cfg.ControlAddr != "" {
+		ca, err := net.ResolveTCPAddr("tcp", s.cfg.ControlAddr)
+		if err != nil {
+			s.ln.Close()
+			s.udp.Close()
+			return err
+		}
+		if s.controlLn, err = net.ListenTCP("tcp", ca); err != nil {
+			s.ln.Close()
+			s.udp.Close()
+			return err
+		}
+	}
 	return nil
 }
 
@@ -489,18 +511,27 @@ func (s *Server) Addr() *net.TCPAddr { return s.ln.Addr().(*net.TCPAddr) }
 func (s *Server) Close() {
 	s.ln.Close()
 	s.udp.Close()
+	if s.controlLn != nil {
+		s.controlLn.Close()
+	}
 }
 
 func (s *Server) Serve() error {
 	go s.serveUDP()
 	go s.janitor()
+	if s.controlLn != nil {
+		go s.serveControl()
+	}
 	if s.cfg.Web != "" {
 		go s.serveWeb()
 	}
 	if s.cfg.FederationPresence {
 		go s.presenceSupervisor()
 	}
-	if len(s.cfg.Federate) > 0 {
+	s.mu.Lock()
+	havePeers := len(s.cfg.Federate) > 0
+	s.mu.Unlock()
+	if havePeers {
 		go s.peerGossip()
 	}
 	if s.cfg.DiscoverLAN {
@@ -682,8 +713,13 @@ func (s *Server) handle(c *net.TCPConn) {
 	if err != nil {
 		return
 	}
-	if t == tFedHello || t == tFedHello2 {
+	if t == tFedHello3 || t == tFedHello2 {
 		s.serveFederation(c, ip, t, p)
+		return
+	}
+	if t == tFedChallenge3 || t == tFedAuth3 || t == tFedChallenge2 || t == tFedAuth2 {
+		// v1 used 33/34 as CHALLENGE/AUTH; a connection that starts there is never accepted.
+		sendError(c, errVersion)
 		return
 	}
 	if len(p) < headerSize || !bytes.Equal(p[:4], []byte("MHGS")) {

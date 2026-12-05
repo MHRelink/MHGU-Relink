@@ -14,6 +14,7 @@ import (
 func start(t *testing.T, edit func(*Config)) *Server {
 	cfg := DefaultConfig()
 	cfg.Addr = "127.0.0.1:0"
+	cfg.ControlAddr = "127.0.0.1:0"
 	cfg.Web = ""
 	cfg.IdentityFile = ""
 	cfg.FederationState = ""

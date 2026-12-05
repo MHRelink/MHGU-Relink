@@ -48,18 +48,26 @@ func main() {
 	flag.StringVar(&cfg.IdentityFile, "identity", cfg.IdentityFile, "Ed25519 seed file (empty: ephemeral)")
 	flag.StringVar(&cfg.FederationState, "federation-state", cfg.FederationState, "admin-approved peers (empty: not persisted)")
 	flag.StringVar(&cfg.Advertise, "advertise", cfg.Advertise, "address published in /.well-known/mhgu-federation")
-	flag.StringVar(&cfg.FederationToken, "federation-token", cfg.FederationToken, "accept federation from servers that prove this shared token (v1)")
+	flag.StringVar(&cfg.ControlAddr, "control-addr", cfg.ControlAddr, "TLS 1.3 federation control address (empty: v3 off, v2 only)")
+	minVersion := flag.Int("federation-min-version", cfg.FederationMinVersion, "oldest MHGF version accepted: 3 (v3 only) or 2 (also v2)")
 	flag.StringVar(&cfg.FederationName, "federation-name", cfg.FederationName, "our name in peers' logs")
 	flag.BoolVar(&cfg.FederationPresence, "federation-presence", cfg.FederationPresence, "share online friends with peers")
 	flag.BoolVar(&cfg.FederationAuto, "federation-auto", cfg.FederationAuto, "automatically federate with peers introduced by configured peers")
 	flag.IntVar(&cfg.FederationAutoMax, "federation-auto-max", cfg.FederationAutoMax, "most peers -federation-auto may add")
 	flag.BoolVar(&cfg.DiscoverLAN, "discover-lan", cfg.DiscoverLAN, "announce/collect LAN federation candidates (never auto-join)")
 	var federate, allow multiFlag
-	flag.Var(&federate, "federate", "peer: ADDR[,TOKEN_OR_ID[,NAME]] (repeatable)")
+	flag.Var(&federate, "federate", "peer: ADDR[,ed25519:ID[,NAME[,CONTROL]]] (repeatable)")
 	flag.Var(&allow, "federation-allow", "identity accepted for federation, or * (repeatable)")
 	transitive := flag.String("federation-transitive", "0", "advertise hubs up to N extra hops away")
 	flag.Parse()
 
+	if *minVersion != 2 && *minVersion != 3 {
+		log.Fatalf("-federation-min-version %d: 3 (v3 only) or 2 (also v2)", *minVersion)
+	}
+	cfg.FederationMinVersion = *minVersion
+	if cfg.ControlAddr == "" && cfg.FederationMinVersion == 3 {
+		log.Fatalf("-control-addr is empty: v3 needs a TLS control port (or use -federation-min-version 2)")
+	}
 	if *minProto > 0xFFFF || *maxProto > 0xFFFF {
 		log.Fatalf("link protocol numbers are at most 65535")
 	}
@@ -128,6 +136,7 @@ func main() {
 	}
 	log.Printf("link protocols that play together: %s", Settings{LinkPoolLow: cfg.LinkPoolLow, LinkPoolHigh: cfg.LinkPoolHigh}.poolText())
 	log.Printf("federation identity %s%s", s.identity.ID, map[bool]string{true: " (ephemeral: -identity FILE to keep it)", false: ""}[cfg.IdentityFile == ""])
+	log.Printf("MHGF v%d (minimum %d); control plane %s", s.fedVersionMax(), cfg.FederationMinVersion, s.controlLogLine())
 	if len(cfg.FederationAllow) > 0 {
 		log.Printf("accepting federated identities: %s", strings.Join(cfg.FederationAllow, ", "))
 	}
@@ -147,7 +156,7 @@ func main() {
 		log.Printf("automatic federation on: peers introduced by peers up to %d server(s)", cfg.FederationAutoMax)
 	}
 	if len(cfg.Federate) > 0 {
-		log.Printf("federating with %d server(s); incoming federation %s", len(cfg.Federate), map[bool]string{true: "on", false: "off (no -federation-token)"}[cfg.FederationToken != ""])
+		log.Printf("federating with %d server(s)", len(cfg.Federate))
 	}
 	if *settings != "" {
 		go reloadOnHangup(s, *settings, flags)
@@ -156,29 +165,31 @@ func main() {
 }
 
 func parseFederate(v string) (Peer, error) {
-	parts := strings.SplitN(v, ",", 3)
+	parts := strings.SplitN(v, ",", 4)
 	p := Peer{Addr: strings.TrimSpace(parts[0])}
 	if p.Addr == "" {
-		return p, fmt.Errorf("-federate %q: addr[,token_or_id[,name]]", v)
+		return p, fmt.Errorf("-federate %q: addr[,ed25519:ID[,name[,control]]]", v)
 	}
 	if len(parts) > 1 {
 		second := strings.TrimSpace(parts[1])
 		if strings.HasPrefix(second, fedIDPrefix) {
 			p.Key = second
 		} else {
-			p.Token = second
+			return p, fmt.Errorf("-federate %q: the second field must be ed25519:<id> (v1 tokens are gone)", v)
 		}
 	}
 	if len(parts) > 2 {
 		p.Name = strings.TrimSpace(parts[2])
 	}
+	if len(parts) > 3 {
+		p.Control = strings.TrimSpace(parts[3])
+	}
 	if p.Name == "" {
 		p.Name = p.Addr
 	}
-	if p.Key == "" && p.Token == "" && !strings.HasPrefix(p.Addr, "http") {
-		// A bare addr gets a peer with no credential: only useful with -federation-allow on the other
-		// side plus a well-known URL. Make the error explicit rather than failing every search.
-		log.Printf("federation: peer %s has no key or token; it will only work as a well-known URL", p.Addr)
+	if p.Key == "" && !strings.HasPrefix(p.Addr, "http") {
+		// A bare address works when the peer publishes a well-known document and allows us.
+		log.Printf("federation: peer %s has no id; only its well-known URL can identify it", p.Addr)
 	}
 	return p, nil
 }

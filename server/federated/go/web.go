@@ -143,6 +143,9 @@ type apiDoc struct {
 	FederatedJoins    uint64          `json:"federated_joins"`
 	FederatedBytes    uint64          `json:"federated_bytes"`
 	FederatedPresence int             `json:"federated_presence"`
+	FederationVersion int             `json:"federation_version"`
+	FederationMin     int             `json:"federation_min_version"`
+	ControlEndpoint   string          `json:"control_endpoint"`
 }
 
 func (s *Server) apiJSON() string {
@@ -181,9 +184,11 @@ func (s *Server) apiJSON() string {
 	bytes := s.fed.bytes.Load()
 	presence := len(s.fed.remotePresence)
 	s.mu.Unlock()
+	version, minVersion := s.versionSummary()
 	doc := apiDoc{Uptime: uint64(now.Sub(s.startedAt).Seconds()), Conns: conns, Players: players,
 		Hubs: hubs, Peers: s.peerViews(), Candidates: s.candidateViews(),
-		FederatedJoins: joins, FederatedBytes: bytes, FederatedPresence: presence}
+		FederatedJoins: joins, FederatedBytes: bytes, FederatedPresence: presence,
+		FederationVersion: version, FederationMin: minVersion, ControlEndpoint: s.advertisedControlEndpoint()}
 	b, _ := json.Marshal(doc)
 	return string(b)
 }
@@ -192,10 +197,19 @@ func (s *Server) adminPage() string {
 	var b strings.Builder
 	b.WriteString("<!doctype html><meta charset=utf-8><title>mhgu-hub admin</title><h1>mhgu-hub</h1>")
 	b.WriteString("<p>identity <code>" + s.identity.ID + "</code></p>")
-	b.WriteString("<h2>Federation peers</h2><table border=1 cellpadding=4><tr><th>name</th><th>address</th><th>online</th><th>rtt</th><th>hubs</th><th>error</th></tr>")
+	b.WriteString(fmt.Sprintf("<p>MHGF v%d (min version %d), control %s</p>",
+		s.fedVersionMax(), s.cfg.FederationMinVersion, html(s.controlLogLine())))
+	b.WriteString("<h2>Federation peers</h2><table border=1 cellpadding=4><tr><th>name</th><th>address</th><th>control</th><th>version</th><th>online</th><th>rtt</th><th>hubs</th><th>error</th></tr>")
 	for _, p := range s.peerViews() {
-		b.WriteString(fmt.Sprintf("<tr><td>%s</td><td>%s</td><td>%v</td><td>%d ms</td><td>%d</td><td>%s</td></tr>",
-			html(p.Name), html(p.Addr), p.Online, p.RTTMS, p.Hubs, html(p.Error)))
+		v := fmt.Sprintf("v%d", p.Version)
+		if p.Version == 0 {
+			v = "-"
+		}
+		if p.Degraded {
+			v += " (degraded)"
+		}
+		b.WriteString(fmt.Sprintf("<tr><td>%s</td><td>%s</td><td>%s</td><td>%s</td><td>%v</td><td>%d ms</td><td>%d</td><td>%s</td></tr>",
+			html(p.Name), html(p.Addr), html(p.Control), v, p.Online, p.RTTMS, p.Hubs, html(p.Error)))
 	}
 	b.WriteString("</table><h2>Discovered peers (LAN)</h2><table border=1 cellpadding=4><tr><th>id</th><th>name</th><th>address</th><th>age</th><th>approved</th><th></th></tr>")
 	for _, c := range s.candidateViews() {
