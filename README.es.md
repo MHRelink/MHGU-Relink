@@ -377,7 +377,7 @@ incluido en este repositorio). Por defecto, esto te permite ver a otros jugadore
 Si solo quieres jugar con amigos o grupos ya formados, pon una clave de emparejamiento en el menú F1. Quienes tengan
 la misma clave solo se verán entre sí.
 
-Consulta [server/README.md](server/README.md) si quieres alojar tu propio servidor LDN. Si no se puede conectar con el
+Consulta [server/original/README.md](server/original/README.md) si quieres alojar tu propio servidor LDN. Si no se puede conectar con el
 servidor de salas, un aviso en la parte de arriba de la pantalla te lo dirá. Intento mantener el servidor LDN activo
 24/7.
 
@@ -743,10 +743,8 @@ como botones), y ahí las capturas de pantalla salen negras.
 | `updater/` | `mhgurecomp-updater`: instala la última release de GitHub sobre la carpeta del juego y luego inicia el juego |
 | `docs/` | `STATUS.md`: progreso, notas de diseño, hallazgos de ingeniería inversa, opciones de depuración |
 | `android/` | la app de Android: manifiesto, actividades Java y la compilación del APK (`apk.mk`) |
-| `server/` | el servidor de salas (LDN) para el multijugador en línea, ver [server/README.md](server/README.md) |
-| `server-federated/` | el mismo servidor de salas con federación (MHGF v2), ver [server-federated/README.md](server-federated/README.md) y [docs/FEDERATION.md](docs/FEDERATION.md) |
-| `docs/FEDERATION-V3.md` | diseño MHGF v3: TLS de control, anuncios firmados, solo v3 por defecto |
-| `server-federated-py/` | la implementación Python del mismo servidor con federación, ver [server-federated-py/README.md](server-federated-py/README.md) |
+| `server/` | todos los servidores de salas (LDN), ver [server/README.md](server/README.md) |
+| `server/original/`, `server/federated/{go,python,rust}/` | implementaciones, ver [server/README.md](server/README.md) |
 | `tests/` | pruebas que solo usan el host (ajustes, menú de ajustes, traducciones) y no necesitan archivos del juego |
 | `third_party/` | código fuente fijado de las bibliotecas incluidas (SDL3, shaderc, FFmpeg, ImGui, FSR) |
 | `extras/` | `cheats/`: archivos de trucos que los jugadores pueden copiar a su carpeta `cheats`; `pipelines.list` |

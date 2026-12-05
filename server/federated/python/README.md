@@ -1,12 +1,12 @@
 # MHGU hub server（Python + 联邦）
 
-本目录是 MHGU 大厅服务器的 Python 实现，独立于 `server/`（原版 Go）与 `server-federated/`（Go 联邦），
+本目录是 MHGU 大厅服务器的 Python 实现，独立于 `server/original/`（原版 Go）与 `server/federated/go/`（Go 联邦），
 实现同一套客户端协议和 **MHGF v1/v2** 联邦协议。玩家仍只连接自己的服务器；列表中出现对端 hub，
 加入时由本服代理，TCP 经两段中继；UDP 默认走两段中继，路径上的服务器互相 `-federate`
 且双方游戏都开 Direct 时支持跨服打洞（直连和传递链路都有效，失败回退中继）。
 
-- 协议规范：[`../docs/FEDERATION.md`](../docs/FEDERATION.md)
-- 其他实现：[`../server/`](../server)、[`../server-federated/`](../server-federated)、[`../mhgu-hub/`](../mhgu-hub)
+- 协议规范：[`../docs/FEDERATION.md`](../../../docs/FEDERATION.md)
+- 其他实现：[`../../original/`](../../original)、[`../go/`](../go)、[`../rust/`](../rust)
 
 ## 依赖
 
@@ -14,7 +14,7 @@
 - [`cryptography`](https://pypi.org/project/cryptography/)（仅用于 Ed25519；其余全部标准库）
 
 ```sh
-cd server-federated-py
+cd server/federated/python
 python3 -m venv .venv
 . .venv/bin/activate
 pip install -r requirements.txt
@@ -72,7 +72,7 @@ mhgu-hub-py -addr :39510 -web :39511
 | `-settings` | 空 | 四个热更新设置的文件，SIGHUP 重载 |
 
 其余参数（`-max-conns`、`-max-hubs`、`-list-max`、`-bandwidth`、`-min-proto` 等）与原版
-[`server/README.md`](../server/README.md) 一致。
+[`server/README.md`](../../original/README.md) 一致。
 
 也接受 `-separate-phones=false`、`-federation-presence=false` 这样的等号写法。
 

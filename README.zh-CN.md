@@ -256,7 +256,7 @@ Escape、Insert、F1 以及 F7 到 F12 被重编译层保留，无法绑定。
 
 如果你只想和好友或固定队伍一起玩，请在 F1 菜单中设置匹配密钥。设置了匹配密钥的玩家只能看到密钥相同的人。
 
-如果你想自己架设 LDN 服务器，请参阅 [server/README.md](server/README.md)。如果无法连接大厅服务器，屏幕顶部会出现提示。我会尽量让 LDN 服务器 24/7 在线。
+如果你想自己架设 LDN 服务器，请参阅 [server/original/README.md](server/original/README.md)。如果无法连接大厅服务器，屏幕顶部会出现提示。我会尽量让 LDN 服务器 24/7 在线。
 
 如果想和好友一起玩，也可以不用 LDN 服务器进行多人游戏。主机需要转发相应端口（默认 39500 TCP/UDP），所有客户端都要在 .ini 文件中填写主机的 IP 地址。（`Join = xxx.xxx.xxx.xxx`）
 
@@ -475,10 +475,13 @@ Arch 没有 `vk_mem_alloc.h` 的软件包；MSYS2 的那个（3.4.0）就是 Win
 | `updater/` | `mhgurecomp-updater`：把 GitHub 上的最新版本安装到游戏文件夹中，然后启动游戏 |
 | `docs/` | `STATUS.md`：进度、设计笔记、逆向工程发现、调试选项 |
 | `android/` | Android 应用：清单文件、Java Activity 以及 APK 构建（`apk.mk`） |
-| `server/` | 用于在线多人游戏的大厅（LDN）服务器，见 [server/README.md](server/README.md) |
-| `server-federated/` | 带大厅联邦（MHGF v2）的 Go 服务器，见 [server-federated/README.md](server-federated/README.md) 与 [docs/FEDERATION.md](docs/FEDERATION.md) |
+| `server/` | 所有大厅（LDN）服务器，见 [server/README.md](server/README.md) |
+| `server/original/` | 原版 Go 大厅服务器（客户端协议基准） |
+| `server/federated/go/` | Go 联邦实现，见 [server/federated/go/README.md](server/federated/go/README.md) |
+| `server/federated/python/` | Python 联邦实现，见 [server/federated/python/README.md](server/federated/python/README.md) |
+| `server/federated/rust/` | 面向 MHGF v3 的 Rust 重写，见 [server/federated/rust/README.md](server/federated/rust/README.md) |
+| `docs/FEDERATION.md` | 当前 MHGF v2 线格式 |
 | `docs/FEDERATION-V3.md` | MHGF v3 设计：控制面 TLS、签名广告、默认只允许 v3 |
-| `server-federated-py/` | 带大厅联邦的 Python 服务器，见 [server-federated-py/README.md](server-federated-py/README.md) |
 | `tests/` | 仅在宿主端运行、不需要游戏文件的测试（设置、设置菜单、翻译） |
 | `third_party/` | 编译进程序的库的固定版本源码（SDL3、shaderc、FFmpeg、ImGui、FSR） |
 | `extras/` | `cheats/`：玩家可以复制到自己 `cheats` 文件夹中的金手指文件；`pipelines.list` |

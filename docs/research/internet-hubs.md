@@ -1,6 +1,6 @@
 # Internet hubs without port forwarding (planned 2026-10-25; steps 2-3 done 2026-10-29, step 4 2026-11-08)
 
-Status: the relay / lobby server (server/) and its client in runtime/net/ldn.c work (docs/STATUS.md "Internet hubs
+Status: the relay / lobby server (server/original/) and its client in runtime/net/ldn.c work (docs/STATUS.md "Internet hubs
 through a hub server"). Friends are grouped by a matchmaking key ([Multiplayer] Key) rather than a room code: same
 key, same hub list; no key, the public list. Direct UDP by hole punching (step 4) is in, with the relay as the
 fallback and ini Direct = Off as the relay-only option (STATUS.md has how and what was measured). Still open: step 1

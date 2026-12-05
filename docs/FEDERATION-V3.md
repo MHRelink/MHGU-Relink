@@ -197,10 +197,11 @@ v3 要求所有实现支持：
 
 三份实现按同一份线格式推进：
 
-- [ ] Go `server-federated`：控制端口 + TLS、HELLO3、HUBS3/PEERS3 签名、JOIN v3 明文
-- [ ] Python `server-federated-py`：同上
-- [ ] Rust `mhgu-hub`：同上（控制 TLS 需要把单请求连接泛化到 `Read+Write`；
-      存在性同步保持单请求快照或继续明文 v2 直到完成）
+- [ ] Go `server/federated/go`：控制端口 + TLS、HELLO3、HUBS3/PEERS3 签名、JOIN v3 明文
+- [ ] Python `server/federated/python`：同上
+- [x] Rust `server/federated/rust`：v3 核心已建立（identity、帧、origin 签名 HubAd 及测试）；
+      异步大厅/联邦服务器仍在迁移
+- [ ] Rust：tokio 大厅协议、TLS 控制端口、HELLO3、PEERS3、直连与自动组网
 - [ ] 互操作矩阵：v3↔v3、v3↔v2(min=2)、v2↔v2；三语言两两
 - [ ] `peer-probe` 增加 `-v3` / TLS 控制探测
 - [ ] 管理页显示 peer 版本、控制地址、签名状态

@@ -9,7 +9,7 @@
 
 脚本会：
 
-1. 在 `server-federated/` 构建 `mhgu-hub-go`；
+1. 在 `server/federated/go/` 构建 `mhgu-hub-go`；
 2. 在临时目录生成两份 Ed25519 身份；
 3. 启动：
    - A：游戏 `127.0.0.1:39510`，Web `127.0.0.1:39511`
@@ -26,7 +26,7 @@ go run ../peer-probe -peer http://127.0.0.1:39511 -list
 ```
 
 用 v2 Ed25519 时，把各自的 id 写进对方的 `-federation-allow`，并把 `-federate` 的第二项
-从 token 换成 `ed25519:<id>`。协议细节见 [`../../../docs/FEDERATION.md`](../../../docs/FEDERATION.md)。
+从 token 换成 `ed25519:<id>`。协议细节见 [`../../../docs/FEDERATION.md`](../../../../../docs/FEDERATION.md)。
 
 ## Docker Compose
 

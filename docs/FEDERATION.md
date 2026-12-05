@@ -4,13 +4,13 @@
 > origin 签名广告、默认只允许 v3（v1 删除），并把直连/传递直连/PEERS 自动组网列为必需能力。
 > 本文继续描述当前代码实际使用的 v2 线格式，v2 兼容路径保持不变。
 
-本文是 `server/`（原版 Go 大厅）、`server-federated/`（Go 联邦版）和 `mhgu-hub/`（Rust 联邦版）
+本文是 `server/`（原版 Go 大厅）、`server/federated/go/`（Go 联邦版）和 `server/federated/rust/`（Rust 联邦版）
 共同遵循的联邦协议规范。只要实现本文件中的线格式，就能与任意一个现有服务端互相加入联邦；
-`server-federated/` 与 `mhgu-hub/` 都可以作为可运行的参考实现。
+`server/federated/go/` 与 `server/federated/rust/` 都可以作为可运行的参考实现。
 
 - **原版 Go 服务端** `server/`：基础大厅/中继，不含联邦，作为客户端协议和行为的基准。
-- **Go 联邦版** `server-federated/`：在本仓库内、基于原版 Go 代码扩展联邦。
-- **Rust 联邦版** `mhgu-hub/`：独立实现，与 Go 联邦版使用同一套 MHGF 线格式。
+- **Go 联邦版** `server/federated/go/`：在本仓库内、基于原版 Go 代码扩展联邦。
+- **Rust 联邦版** `server/federated/rust/`：独立实现，与 Go 联邦版使用同一套 MHGF 线格式。
 
 协议版本：**v2**（Ed25519 身份）；同时兼容 **v1**（共享 token）。客户端协议、`HUBS4`、
 会话代码、房间和游戏链路完全不变，玩家始终只连接自己所在的那台服务器。
@@ -405,12 +405,12 @@ v1 token 永远不会写入该文件。
 
 ```sh
 # B：接受 A 的 id，并发布 well-known
-mhgu-hub -identity /var/lib/mhgu-hub/identity \
+mhgu-hub -identity /var/lib/server/federated/rust/identity \
          -advertise hub-b.example:39510 -web :39511 \
          -federation-allow 'ed25519:AAAAAAAAAAAAAAAA'
 
 # A：通过 well-known 找到 B
-mhgu-hub -identity /var/lib/mhgu-hub/identity \
+mhgu-hub -identity /var/lib/server/federated/rust/identity \
          -federate 'http://hub-b.example:39511'
 
 # 或直接写地址 + 期望 id
@@ -420,7 +420,7 @@ mhgu-hub -federate 'hub-b.example:39510,ed25519:ABCDEFGH12345678,B'
 Go 版对应：
 
 ```sh
-cd server-federated
+cd server/federated/go
 go build -o mhgu-hub-go .
 
 # v1 共享 token
@@ -438,18 +438,18 @@ go run ./examples/peer-probe -peer http://hub-b.example:39511 -list
 Python 版：
 
 ```sh
-cd server-federated-py
+cd server/federated/python
 pip install -r requirements.txt
 python3 -m mhgu_hub -addr :39510 -web :39511 -identity mhgu-hub.identity \
   -federation-token secret -federate 'hub-b.example:39510,secret,B'
 ```
 
 双方都要配置对方；联邦是双向的。完整的可运行示例见
-[`server-federated/examples`](../server-federated/examples)。
+[`server/federated/go/examples`](../server/federated/go/examples)。
 
 ## 11. 实现对照
 
-| 能力 | 原版 Go `server/` | Go 联邦 `server-federated/` | Python 联邦 `server-federated-py/` | Rust `mhgu-hub/` |
+| 能力 | 原版 Go `server/` | Go 联邦 `server/federated/go/` | Python 联邦 `server/federated/python/` | Rust `server/federated/rust/` |
 |---|---|---|---|---|
 | 客户端协议 / HUBS4 / 代码 / 好友 | ✅ | ✅（同原版） | ✅ | ✅ |
 | MHGF v1 token | — | ✅ | ✅ | ✅ |
@@ -464,5 +464,5 @@ python3 -m mhgu_hub -addr :39510 -web :39511 -identity mhgu-hub.identity \
 | well-known / 管理页 | — | ✅ | ✅ | ✅ |
 
 互操作测试覆盖 Go↔Rust、Go↔Python、Python↔Rust 的 v1/v2 双向 LIST、JOIN、TCP 和 UDP
-（见 `server-federated/federation_test.go`、`server-federated-py/tests/` 与本仓库的 Rust 测试），
+（见 `server/federated/go/federation_test.go`、`server/federated/python/tests/` 与本仓库的 Rust 测试），
 包括三服传递直连和自动网格发现。

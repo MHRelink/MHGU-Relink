@@ -1,7 +1,7 @@
 """Wire formats of the MHGU hub server protocol and MHGF federation.
 
-Keep these byte-for-byte identical to server/ (Go), server-federated/ (Go) and
-mhgu-hub/ (Rust); docs/FEDERATION.md is the normative description.
+Keep these byte-for-byte identical to server/ (Go), server/federated/go/ (Go) and
+server/federated/rust/ (Rust); docs/FEDERATION.md is the normative description.
 """
 
 from __future__ import annotations

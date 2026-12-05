@@ -346,7 +346,7 @@ LAN이나 VLAN에서는 별도 설정 없이 바로 작동합니다. 같은 네�
 
 친구나 미리 모인 그룹과만 플레이하고 싶다면 F1 메뉴에서 매치메이킹 키를 설정하세요. 매치메이킹 키를 설정한 사람들은 같은 키를 쓰는 사람끼리만 서로 볼 수 있습니다.
 
-직접 LDN 서버를 호스팅하려면 [server/README.md](server/README.md)를 참고하세요. 집회소 서버에 연결할 수 없으면 화면 위쪽에 알림이 표시됩니다. LDN 서버는 가능한 한 24시간 내내 켜 두려고 합니다.
+직접 LDN 서버를 호스팅하려면 [server/original/README.md](server/original/README.md)를 참고하세요. 집회소 서버에 연결할 수 없으면 화면 위쪽에 알림이 표시됩니다. LDN 서버는 가능한 한 24시간 내내 켜 두려고 합니다.
 
 친구와 함께 플레이할 때는 LDN 서버 없이도 멀티플레이를 할 수 있습니다. 호스트는 해당 포트(기본값 39500 TCP/UDP)를 포워딩해야 하고, 모든 클라이언트는 .ini 파일에 호스트의 IP 주소를 설정해야 합니다. (`Join = xxx.xxx.xxx.xxx`)
 
@@ -661,10 +661,8 @@ Mesa의 소프트웨어 드라이버를 사용하세요. WSLg에서는 마우스
 | `updater/` | `mhgurecomp-updater`: GitHub의 최신 릴리스를 게임 폴더에 설치한 뒤 게임을 실행 |
 | `docs/` | `STATUS.md`: 진행 상황, 설계 메모, 리버스 엔지니어링 결과, 디버그 옵션 |
 | `android/` | Android 앱: 매니페스트, Java 액티비티, APK 빌드(`apk.mk`) |
-| `server/` | 온라인 멀티플레이용 집회소(LDN) 서버. [server/README.md](server/README.md) 참고 |
-| `server-federated/` | 허브 연합(MHGF v2)을 지원하는 Go 서버. [server-federated/README.md](server-federated/README.md) 및 [docs/FEDERATION.md](docs/FEDERATION.md) 참고 |
-| `docs/FEDERATION-V3.md` | MHGF v3 설계: 제어면 TLS, 서명 광고, 기본 v3 전용 |
-| `server-federated-py/` | 허브 연합을 지원하는 Python 서버. [server-federated-py/README.md](server-federated-py/README.md) 참고 |
+| `server/` | 모든 허브(LDN) 서버, [server/README.md](server/README.md) 참고 |
+| `server/original/`, `server/federated/{go,python,rust}/` | 구현, [server/README.md](server/README.md) 참고 |
 | `tests/` | 게임 파일이 필요 없는 호스트 전용 테스트(설정, 설정 메뉴, 번역) |
 | `third_party/` | 함께 빌드되는 라이브러리의 고정 소스(SDL3, shaderc, FFmpeg, ImGui, FSR) |
 | `extras/` | `cheats/`: 플레이어가 자신의 `cheats` 폴더에 복사할 수 있는 치트 파일, `pipelines.list` |

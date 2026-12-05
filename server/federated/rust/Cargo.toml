@@ -1,0 +1,15 @@
+[package]
+name = "mhgu-hub"
+version = "0.3.0"
+edition = "2021"
+license = "MIT"
+description = "MHGU hub server with MHGF v3 federation"
+
+[dependencies]
+ed25519-dalek = { version = "2", features = ["rand_core"] }
+rand = "0.8"
+sha2 = "0.10"
+thiserror = "2"
+
+[dev-dependencies]
+hex = "0.4"

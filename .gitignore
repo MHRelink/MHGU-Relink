@@ -35,11 +35,14 @@ __pycache__/
 # the hub servers built in place
 server/mhgurecomp-hubserver
 server/mhgurecomp-hubserver.exe
-server-federated/mhgu-hub-go
-server-federated/mhgu-hub-go.exe
-server-federated/mhgu-hub.identity
-server-federated/mhgu-hub.federation
-server-federated-py/mhgu-hub.identity
-server-federated-py/mhgu-hub.federation
+server/federated/go/mhgu-hub-go
+server/federated/go/mhgu-hub-go.exe
+server/federated/go/mhgu-hub.identity
+server/federated/go/mhgu-hub.federation
+server/federated/python/mhgu-hub.identity
+server/federated/python/mhgu-hub.federation
 mhgu-hub.identity
 mhgu-hub.federation
+
+# Rust build output
+**/target/

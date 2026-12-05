@@ -354,7 +354,7 @@ The game also comes with my own LDN server preloaded (server software for hostin
 
 If you only want to play with friends or premade groups, set a matchmaking key in the F1 menu. Everyone who has a matchmaking key set, can only see each other.
 
-See [server/README.md](server/README.md) if you want to host your own LDN server. If the hub server can't be reached, a notice at the top of the screen will tell you. I try to keep the LDN server up 24/7.
+See [server/original/README.md](server/original/README.md) if you want to host your own LDN server. If the hub server can't be reached, a notice at the top of the screen will tell you. I try to keep the LDN server up 24/7.
 
 You can also play multiplayer without an LDN server if you want to play with your friends. The host needs to forward the right port (39500 TCP/UDP by default), and all clients need to configure the host's IP address in their .ini file. (`Join = xxx.xxx.xxx.xxx`)
 
@@ -688,10 +688,13 @@ buttons), and screenshots come out black there.
 | `updater/` | `mhgurecomp-updater`: installs the latest GitHub release over the game folder, then starts the game |
 | `docs/` | `STATUS.md`: progress, design notes, reverse-engineering findings, debug options |
 | `android/` | the Android app: manifest, Java activities and the APK build (`apk.mk`) |
-| `server/` | the hub (LDN) server for online multiplayer, see [server/README.md](server/README.md) |
-| `server-federated/` | the same hub server with hub federation (MHGF v2), see [server-federated/README.md](server-federated/README.md) and [docs/FEDERATION.md](docs/FEDERATION.md) |
+| `server/` | all hub (LDN) servers, see [server/README.md](server/README.md) |
+| `server/original/` | the original Go hub server (client-protocol reference) |
+| `server/federated/go/` | Go federation implementation, see [server/federated/go/README.md](server/federated/go/README.md) |
+| `server/federated/python/` | Python federation implementation, see [server/federated/python/README.md](server/federated/python/README.md) |
+| `server/federated/rust/` | Rust rewrite targeting MHGF v3, see [server/federated/rust/README.md](server/federated/rust/README.md) |
+| `docs/FEDERATION.md` | current MHGF v2 wire format |
 | `docs/FEDERATION-V3.md` | MHGF v3 design: TLS control plane, signed advertisements, v3-only default |
-| `server-federated-py/` | the Python implementation of the same hub server with federation, see [server-federated-py/README.md](server-federated-py/README.md) |
 | `tests/` | host-only tests (settings, settings menu, translations) that need no game files |
 | `third_party/` | pinned sources of the libraries built in (SDL3, shaderc, FFmpeg, ImGui, FSR) |
 | `extras/` | `cheats/`: cheat files players can copy into their `cheats` folder; `pipelines.list` |

@@ -1,0 +1,11 @@
+//! MHGU hub server — MHGF v3 core.
+//!
+//! The game-facing protocol is the same as `server/original/` (MHGS/MHGR, LIST/HOST/
+//! JOIN/ATTACH, HUBS4, session codes, PRESENCE, TCP splice, UDP relay). This crate starts
+//! with the v3 federation layer: identities, frames, HELLO3 transcript and origin-signed
+//! advertisements. The asynchronous server is built on top.
+
+pub mod identity;
+pub mod protocol;
+
+pub use identity::Identity;

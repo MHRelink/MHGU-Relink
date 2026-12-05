@@ -1,13 +1,13 @@
 # MHGU hub server（Go + 联邦）
 
-本目录是原版 Go 大厅服务器 `server/` 的联邦版本：保留原版的客户端协议、中继、会话代码、
+本目录是原版 Go 大厅服务器 `server/original/` 的联邦版本：保留原版的客户端协议、中继、会话代码、
 好友列表和热更新设置，并加入 **MHGF v2** 联邦能力。玩家仍然只连接自己的服务器；列表里会出现
 对端服务器的 hub，选中后由本服代理加入，TCP 与 UDP 都经两段中继桥接。
 
-- 原版参考实现：`../server/`（不含联邦，保持不动）
-- Rust 联邦实现：`../mhgu-hub/`（同一套 MHGF 线格式）
-- Python 联邦实现：`../server-federated-py/`（同一套 MHGF 线格式）
-- **协议规范**：[`../docs/FEDERATION.md`](../docs/FEDERATION.md)
+- 原版参考实现：`../../original/`（不含联邦，保持不动）
+- Rust 联邦实现：`../rust/`（同一套 MHGF 线格式）
+- Python 联邦实现：`../python/`（同一套 MHGF 线格式）
+- **协议规范**：[`../docs/FEDERATION.md`](../../../docs/FEDERATION.md)
 - 可运行示例：[`examples/`](examples/)
 
 ## 构建与测试
@@ -15,7 +15,7 @@
 需要 Go 1.22+，只使用标准库。
 
 ```sh
-cd server-federated
+cd server/federated/go
 go build -o mhgu-hub-go .
 go test ./...
 ```
@@ -114,4 +114,4 @@ Rust 与 Go 两个联邦实现可以互相加入联邦；v1（共享 token）和
 - [`examples/two-hubs`](examples/two-hubs)：本机启动两个联邦服务器的脚本与说明。
 
 协议细节（逐字段线格式、transcript、错误码、presence 记录、传递规则）见
-[`../docs/FEDERATION.md`](../docs/FEDERATION.md)。
+[`../docs/FEDERATION.md`](../../../docs/FEDERATION.md)。

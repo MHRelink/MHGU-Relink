@@ -1,4 +1,0 @@
-/target/
-# hub server state (identity seed, admin-approved federation peers)
-*.identity
-*.federation
