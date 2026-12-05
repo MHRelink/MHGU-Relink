@@ -9,6 +9,7 @@ pub mod identity;
 pub mod federation;
 pub mod protocol;
 pub mod server;
+pub(crate) mod web;
 
 pub use identity::Identity;
 

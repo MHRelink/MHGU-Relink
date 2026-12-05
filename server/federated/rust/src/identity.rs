@@ -80,6 +80,16 @@ impl Identity {
     }
 }
 
+/// Lower-case hex, as MHGF documents publish public keys.
+pub fn hex_bytes(b: &[u8]) -> String {
+    use std::fmt::Write;
+    let mut s = String::with_capacity(b.len() * 2);
+    for x in b {
+        let _ = write!(s, "{x:02x}");
+    }
+    s
+}
+
 pub fn identity_id(public: &[u8; 32]) -> String {
     let digest = Sha256::digest(public);
     let mut out = String::with_capacity(ID_PREFIX.len() + 16);

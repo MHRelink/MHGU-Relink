@@ -1,16 +1,18 @@
 //! Async hub server: the game-facing protocol from `server/original/server.go`.
 //! Federation v3 is layered on top in later modules.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::future::Future;
 use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex as StdMutex};
+use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
+use serde_json::json;
 use tokio::sync::{mpsc, oneshot, Mutex, RwLock};
 
 use crate::identity::Identity;
@@ -37,6 +39,16 @@ pub struct Config {
     pub federation_presence: bool,
     pub max_presence: usize,
     pub presence_ttl_secs: u64,
+    /// Public/admin web UI address (empty: off).
+    pub web: String,
+    /// Token `/admin` needs (empty: a random one at startup).
+    pub web_token: String,
+    /// Directory of your own web UI (empty: built-in pages).
+    pub web_dir: String,
+    /// Announce/collect LAN federation candidates (never auto-join).
+    pub discover_lan: bool,
+    /// Admin-approved peers: allow/peer lines (empty or "none": not persisted).
+    pub federation_state: String,
 }
 
 impl Default for Config {
@@ -59,6 +71,11 @@ impl Default for Config {
             federation_presence: true,
             max_presence: 2000,
             presence_ttl_secs: p::PRESENCE_TTL_SECS,
+            web: ":39511".into(),
+            web_token: String::new(),
+            web_dir: String::new(),
+            discover_lan: false,
+            federation_state: "mhgu-hub.federation".into(),
         }
     }
 }
@@ -71,6 +88,61 @@ struct Hub {
     info: [u8; p::NETINFO_SIZE],
     out: mpsc::Sender<Vec<u8>>,
     joins: usize,
+    created: Instant,
+}
+
+#[derive(Clone, Default)]
+pub(crate) struct PeerHealth {
+    pub(crate) online: bool,
+    pub(crate) rtt_ms: u64,
+    pub(crate) hubs: usize,
+    pub(crate) error: String,
+}
+
+#[derive(Clone)]
+pub(crate) struct Candidate {
+    pub(crate) id: String,
+    pub(crate) name: String,
+    pub(crate) addr: String,
+    pub(crate) control: String,
+    pub(crate) public: [u8; 32],
+    pub(crate) seen: Instant,
+    pub(crate) configured: bool,
+}
+
+/// One hub as the status API and admin page show it.
+pub struct HubView {
+    pub id: u64,
+    pub players: usize,
+    pub link: u16,
+    pub age: u64,
+    pub room: &'static str,
+    pub count: u8,
+    pub max: u8,
+    pub passcode: Option<u16>,
+    pub hunter_search: bool,
+}
+
+/// One configured federation peer as the status API and admin page show it.
+pub struct PeerView {
+    pub name: String,
+    pub addr: String,
+    pub control: String,
+    pub online: bool,
+    pub rtt_ms: u64,
+    pub hubs: usize,
+    pub error: String,
+    pub version: String,
+}
+
+/// One discovered (never auto-joined) federation candidate.
+pub struct CandidateView {
+    pub id: String,
+    pub name: String,
+    pub addr: String,
+    pub age: u64,
+    pub configured: bool,
+    pub public: [u8; 32],
 }
 
 struct Pending {
@@ -181,11 +253,24 @@ pub struct Server {
     addr: SocketAddr,
     control_addr: SocketAddr,
     rng: AtomicU64,
+    started: Instant,
+    conns: AtomicU64,
+    log: StdMutex<VecDeque<String>>,
+    peer_health: Mutex<HashMap<String, PeerHealth>>,
+    candidates: StdMutex<HashMap<String, Candidate>>,
+    federated_joins: AtomicU64,
+    federated_bytes: Arc<AtomicU64>,
+    web_addr: Option<SocketAddr>,
 }
 
 impl Server {
     pub async fn bind(cfg: Config) -> std::io::Result<Arc<Self>> {
+        let mut cfg = cfg;
         let identity = Identity::load(&cfg.identity_file)?;
+        crate::federation::load_state(&cfg.federation_state, &mut cfg.allow, &mut cfg.peers);
+        if !cfg.web.is_empty() && cfg.web_token.is_empty() {
+            cfg.web_token = random_token();
+        }
         let addr = if cfg.addr.starts_with(':') { format!("0.0.0.0{}", cfg.addr) } else { cfg.addr.clone() };
         let listener = TcpListener::bind(&addr).await?;
         let port = listener.local_addr()?.port();
@@ -199,6 +284,20 @@ impl Server {
         let control_bind = if cfg.control.starts_with(':') { format!("0.0.0.0{}", cfg.control) } else { cfg.control.clone() };
         let control = TcpListener::bind(&control_bind).await?;
         let control_addr = control.local_addr()?;
+        // The web UI is optional and never takes the hub down when its port is busy.
+        let web_listener = if cfg.web.is_empty() {
+            None
+        } else {
+            let bind = if cfg.web.starts_with(':') { format!("0.0.0.0{}", cfg.web) } else { cfg.web.clone() };
+            match TcpListener::bind(&bind).await {
+                Ok(l) => Some(l),
+                Err(e) => {
+                    eprintln!("web: {bind}: {e}");
+                    None
+                }
+            }
+        };
+        let web_addr = web_listener.as_ref().and_then(|l| l.local_addr().ok());
         let server = Arc::new(Self {
             cfg,
             identity,
@@ -219,6 +318,14 @@ impl Server {
             addr: local,
             control_addr,
             rng: AtomicU64::new(1),
+            started: Instant::now(),
+            conns: AtomicU64::new(0),
+            log: StdMutex::new(VecDeque::new()),
+            peer_health: Mutex::new(HashMap::new()),
+            candidates: StdMutex::new(HashMap::new()),
+            federated_joins: AtomicU64::new(0),
+            federated_bytes: Arc::new(AtomicU64::new(0)),
+            web_addr,
         });
         let s = Arc::clone(&server);
         tokio::spawn(async move { s.accept_loop(listener).await });
@@ -230,6 +337,14 @@ impl Server {
         tokio::spawn(async move { s.gossip_loop().await });
         let s = Arc::clone(&server);
         tokio::spawn(async move { s.presence_loop().await });
+        if let Some(web) = web_listener {
+            let s = Arc::clone(&server);
+            tokio::spawn(async move { crate::web::serve(s, web).await });
+        }
+        if server.cfg.discover_lan {
+            let s = Arc::clone(&server);
+            tokio::spawn(async move { s.discovery_loop().await });
+        }
         Ok(server)
     }
 
@@ -246,12 +361,305 @@ impl Server {
         &self.identity
     }
 
+    // ---- status / web surface ------------------------------------------------
+
+    pub fn web_addr(&self) -> Option<SocketAddr> { self.web_addr }
+
+    pub fn web_token(&self) -> &str { &self.cfg.web_token }
+
+    pub fn web_dir(&self) -> &str { &self.cfg.web_dir }
+
+    pub fn web_config(&self) -> &str { &self.cfg.web }
+
+    pub fn discovering_lan(&self) -> bool { self.cfg.discover_lan }
+
+    pub fn uptime_secs(&self) -> u64 { self.started.elapsed().as_secs() }
+
+    pub fn conn_count(&self) -> u64 { self.conns.load(Ordering::Relaxed) }
+
+    pub fn federated_joins(&self) -> u64 { self.federated_joins.load(Ordering::Relaxed) }
+
+    pub fn federated_bytes(&self) -> u64 { self.federated_bytes.load(Ordering::Relaxed) }
+
+    pub async fn federated_presence(&self) -> usize { self.presence.lock().await.remote.len() }
+
+    /// The address published in `/.well-known/mhgu-federation` (advertise, else the bound address).
+    pub fn endpoint_text(&self) -> String {
+        if self.cfg.advertise.is_empty() {
+            self.addr.to_string()
+        } else {
+            self.cfg.advertise.clone()
+        }
+    }
+
+    /// The TLS control endpoint peers should dial.
+    pub fn control_endpoint_text(&self) -> String {
+        let host = if !self.cfg.advertise.is_empty() {
+            let h = self.cfg.advertise.rsplit_once(':').map(|x| x.0).unwrap_or(&self.cfg.advertise);
+            h.trim_matches(['[', ']']).to_string()
+        } else if !self.control_addr.ip().is_unspecified() {
+            self.control_addr.ip().to_string()
+        } else if !self.addr.ip().is_unspecified() {
+            self.addr.ip().to_string()
+        } else {
+            "127.0.0.1".to_string()
+        };
+        format!("{host}:{}", self.control_addr.port())
+    }
+
+    pub fn well_known_json(&self) -> String {
+        json!({
+            "server_id": self.identity.id,
+            "endpoint": self.endpoint_text(),
+            "control_endpoint": self.control_endpoint_text(),
+            "versions": [3, 2],
+            "keys": [{"key_id": self.identity.id, "public_key": crate::identity::hex_bytes(&self.identity.public)}],
+            "capabilities": ["list", "find", "join", "identity", "tls-control", "signed-ads", "peers3"],
+        })
+        .to_string()
+    }
+
+    pub async fn hub_views(&self) -> Vec<HubView> {
+        let rows: Vec<(u64, [u8; 16], u16, [u8; p::NETINFO_SIZE], Instant)> = {
+            let hubs = self.hubs.read().await;
+            hubs.values().map(|h| (h.id, h.room, h.link_proto, h.info, h.created)).collect()
+        };
+        let mut pairs_per_hub: HashMap<u64, usize> = HashMap::new();
+        {
+            let pairs = self.pairs.lock().await;
+            for pair in pairs.values() {
+                let st = pair.state.lock().await;
+                *pairs_per_hub.entry(st.hub).or_insert(0) += 1;
+            }
+        }
+        let now = Instant::now();
+        rows.into_iter()
+            .map(|(id, room, link, info, created)| HubView {
+                id,
+                players: 1 + pairs_per_hub.get(&id).copied().unwrap_or(0),
+                link,
+                age: now.duration_since(created).as_secs(),
+                room: p::room_name(&room),
+                count: info[p::NI_NODE_COUNT],
+                max: info[p::NI_NODE_MAX],
+                passcode: p::passcode(&info),
+                hunter_search: p::hunter_search(&info),
+            })
+            .collect()
+    }
+
+    pub async fn peer_views(&self) -> Vec<PeerView> {
+        let peers = self.fed.read().await.peers.clone();
+        let health = self.peer_health.lock().await.clone();
+        peers
+            .into_iter()
+            .map(|p| {
+                let key = if p.id.is_empty() { p.addr.clone() } else { p.id.clone() };
+                let h = health.get(&key).cloned().unwrap_or_default();
+                PeerView {
+                    name: if p.name.is_empty() { p.addr.clone() } else { p.name.clone() },
+                    addr: p.addr.clone(),
+                    control: crate::federation::Fed::control_addr(&p),
+                    online: h.online && h.error.is_empty(),
+                    rtt_ms: h.rtt_ms,
+                    hubs: h.hubs,
+                    error: h.error,
+                    version: "v3".to_string(),
+                }
+            })
+            .collect()
+    }
+
+    pub async fn candidate_views(&self) -> Vec<CandidateView> {
+        self.prune_candidates();
+        let now = Instant::now();
+        let mut out: Vec<CandidateView> = self.candidates.lock().unwrap().values().map(|c| CandidateView {
+            id: c.id.clone(),
+            name: if c.name.is_empty() { c.id.clone() } else { c.name.clone() },
+            addr: c.addr.clone(),
+            age: now.duration_since(c.seen).as_secs(),
+            configured: c.configured,
+            public: c.public,
+        }).collect();
+        out.sort_by(|a, b| a.id.cmp(&b.id));
+        out
+    }
+
+    pub fn note(&self, line: String) {
+        let mut log = self.log.lock().unwrap();
+        log.push_back(format!("{} {line}", log_stamp()));
+        while log.len() > 300 {
+            log.pop_front();
+        }
+    }
+
+    pub fn note_lines(&self, n: usize) -> Vec<String> {
+        let log = self.log.lock().unwrap();
+        let n = n.min(log.len());
+        log.iter().skip(log.len() - n).cloned().collect()
+    }
+
+    // ---- federation allowlist / candidates / state ---------------------------
+
+    async fn allow_snapshot(&self) -> Vec<String> {
+        let mut out = self.cfg.allow.clone();
+        for id in self.fed.read().await.allow.iter() {
+            if !out.contains(id) {
+                out.push(id.clone());
+            }
+        }
+        out
+    }
+
+    async fn peer_key(&self, idx: usize) -> String {
+        let fed = self.fed.read().await;
+        fed.peers.get(idx)
+            .map(|p| if p.id.is_empty() { p.addr.clone() } else { p.id.clone() })
+            .unwrap_or_default()
+    }
+
+    fn mark_candidate_configured(&self, id: &str) {
+        if let Some(c) = self.candidates.lock().unwrap().get_mut(id) {
+            c.configured = true;
+        }
+    }
+
+    fn prune_candidates(&self) {
+        let now = Instant::now();
+        self.candidates.lock().unwrap()
+            .retain(|_, c| now.duration_since(c.seen) < crate::federation::CANDIDATE_TTL);
+    }
+
+    /// Remember a discovered/introduced peer. Never joins on its own.
+    pub async fn add_candidate(&self, id: &str, name: &str, game_addr: &str, control: &str, public: [u8; 32]) {
+        if id.is_empty() || game_addr.is_empty() {
+            return;
+        }
+        let configured = {
+            let fed = self.fed.read().await;
+            fed.peers.iter().any(|p| p.id == id || p.addr == game_addr)
+        };
+        let control = if control.is_empty() {
+            crate::federation::control_for(game_addr)
+        } else {
+            control.to_string()
+        };
+        let new = {
+            let mut candidates = self.candidates.lock().unwrap();
+            let new = !candidates.contains_key(id);
+            candidates.insert(id.to_string(), Candidate {
+                id: id.to_string(),
+                name: name.to_string(),
+                addr: game_addr.to_string(),
+                control,
+                public,
+                seen: Instant::now(),
+                configured,
+            });
+            new
+        };
+        if new {
+            self.note(format!("federation: discovered candidate {id} at {game_addr}"));
+        }
+    }
+
+    /// Add an approved candidate to the allowlist and peers. The peer still connects normally.
+    pub async fn approve_candidate(&self, id: &str) -> Result<String, String> {
+        let candidate = self.candidates.lock().unwrap().get(id).cloned()
+            .ok_or_else(|| "that candidate is no longer known".to_string())?;
+        {
+            let mut fed = self.fed.write().await;
+            if !fed.allow.iter().any(|a| a == id) {
+                fed.allow.push(id.to_string());
+            }
+            if !fed.peers.iter().any(|p| p.id == id || p.addr == candidate.addr) {
+                fed.peers.push(crate::federation::Peer {
+                    addr: candidate.addr.clone(),
+                    id: id.to_string(),
+                    name: if candidate.name.is_empty() { candidate.addr.clone() } else { candidate.name.clone() },
+                    control: candidate.control.clone(),
+                });
+            }
+        }
+        self.mark_candidate_configured(id);
+        self.note(format!("admin: approved federation candidate {id}"));
+        self.save_state().await;
+        Ok(format!("approved {id} (the peer must approve this server too)"))
+    }
+
+    async fn save_state(&self) {
+        let path = &self.cfg.federation_state;
+        if path.is_empty() || path == "none" {
+            return;
+        }
+        let allow = self.allow_snapshot().await;
+        let peers = self.fed.read().await.peers.clone();
+        if let Err(e) = crate::federation::save_state(path, &allow, &peers) {
+            self.note(format!("federation: saving state: {e}"));
+        }
+    }
+
+    // ---- LAN discovery -------------------------------------------------------
+
+    async fn discovery_loop(self: Arc<Self>) {
+        let bind = format!("0.0.0.0:{}", crate::federation::DISCOVERY_PORT);
+        let udp = match UdpSocket::bind(&bind).await {
+            Ok(u) => u,
+            Err(e) => {
+                self.note(format!("federation: LAN discovery off: UDP {bind} is in use ({e})"));
+                return;
+            }
+        };
+        let _ = udp.set_broadcast(true);
+        let mut buf = vec![0u8; 2048];
+        loop {
+            let endpoint = if self.cfg.advertise.is_empty() {
+                self.addr.to_string()
+            } else {
+                self.cfg.advertise.clone()
+            };
+            let name = if self.cfg.federation_name.is_empty() {
+                self.identity.id.clone()
+            } else {
+                self.cfg.federation_name.clone()
+            };
+            let beacon = crate::federation::beacon(&self.identity, &endpoint, &name);
+            let _ = udp.send_to(&beacon, SocketAddr::from(([255, 255, 255, 255], crate::federation::DISCOVERY_PORT))).await;
+            let _ = udp.send_to(&beacon, SocketAddr::from(([127, 0, 0, 1], crate::federation::DISCOVERY_PORT))).await;
+            let until = Instant::now() + crate::federation::DISCOVERY_EVERY;
+            loop {
+                self.prune_candidates();
+                let left = until.saturating_duration_since(Instant::now());
+                if left.is_zero() {
+                    break;
+                }
+                match tokio::time::timeout(left, udp.recv_from(&mut buf)).await {
+                    Ok(Ok((n, from))) => {
+                        let Some(b) = crate::federation::parse_beacon(&buf[..n]) else { continue };
+                        if b.id == self.identity.id {
+                            continue;
+                        }
+                        let Some(addr) = crate::federation::candidate_endpoint(&b.endpoint, from.ip()) else { continue };
+                        self.add_candidate(&b.id, &b.name, &addr, "", b.public).await;
+                    }
+                    Ok(Err(_)) => break,
+                    Err(_) => break,
+                }
+            }
+        }
+    }
+
     async fn accept_loop(self: &Arc<Self>, listener: TcpListener) {
         loop {
             match listener.accept().await {
                 Ok((stream, _)) => {
+                    self.conns.fetch_add(1, Ordering::Relaxed);
                     let s = Arc::clone(self);
-                    tokio::spawn(async move { let _ = s.handle(stream).await; });
+                    tokio::spawn(async move {
+                        let after = Arc::clone(&s);
+                        let _ = s.handle(stream).await;
+                        after.conns.fetch_sub(1, Ordering::Relaxed);
+                    });
                 }
                 Err(_) => tokio::time::sleep(Duration::from_millis(50)).await,
             }
@@ -324,18 +732,34 @@ impl Server {
                 if let Ok(peers) = res { introduced.extend(peers); }
             }
             if !introduced.is_empty() {
-                let mut fed = self.fed.write().await;
-                if fed.auto {
-                    for p in introduced {
-                        if p.id.is_empty() || fed.peers.iter().any(|x| x.id == p.id || x.addr == p.game_addr) {
-                            continue;
+                // Introductions are candidates for the admin page, whether or not -federation-auto is on.
+                for p in &introduced {
+                    self.add_candidate(&p.id, &p.name, &p.game_addr, &p.control_addr, [0u8; 32]).await;
+                }
+                let auto = self.fed.read().await.auto;
+                if auto {
+                    let mut added = false;
+                    {
+                        let mut fed = self.fed.write().await;
+                        for p in &introduced {
+                            if p.id.is_empty() || fed.peers.iter().any(|x| x.id == p.id || x.addr == p.game_addr) {
+                                continue;
+                            }
+                            if fed.peers.len() >= 64 { break; }
+                            if !fed.allow.iter().any(|a| a == &p.id) {
+                                fed.allow.push(p.id.clone());
+                            }
+                            let name = if p.name.is_empty() { p.game_addr.clone() } else { p.name.clone() };
+                            self.note(format!("federation: auto-added peer {name} at {}", p.game_addr));
+                            fed.peers.push(crate::federation::Peer {
+                                addr: p.game_addr.clone(), id: p.id.clone(), name, control: p.control_addr.clone(),
+                            });
+                            self.mark_candidate_configured(&p.id);
+                            added = true;
                         }
-                        if fed.peers.len() >= 64 { break; }
-                        fed.allow.push(p.id.clone());
-                        fed.peers.push(crate::federation::Peer {
-                            addr: p.game_addr, id: p.id, name: if p.name.is_empty() { p.control_addr.clone() } else { p.name },
-                            control: p.control_addr,
-                        });
+                    }
+                    if added {
+                        self.save_state().await;
                     }
                 }
             }
@@ -350,7 +774,8 @@ impl Server {
             tokio::spawn(async move {
                 let acceptor = { s.fed.read().await.tls_acceptor.clone() };
                 let Ok(mut tls) = acceptor.accept(tcp).await else { return };
-                let Ok(peer_id) = crate::federation::server_handshake(&mut tls, &s.identity, &s.cfg.allow, &s.cfg.federation_name, &s.cfg.advertise).await else { return };
+                let allow = s.allow_snapshot().await;
+                let Ok(peer_id) = crate::federation::server_handshake(&mut tls, &s.identity, &allow, &s.cfg.federation_name, &s.cfg.advertise).await else { return };
                 let peer_idx = s.peer_index_by_id(&peer_id).await;
                 let (t, payload) = match read_frame_async_generic(&mut tls).await { Ok(v) => v, Err(_) => return };
                 match t {
@@ -534,6 +959,8 @@ impl Server {
         let mut all = Vec::new();
         let depth = self.cfg.transitive;
         for idx in 0..n {
+            let key = self.peer_key(idx).await;
+            let started = Instant::now();
             let res = {
                 let fed = self.fed.read().await;
                 if depth > 0 {
@@ -542,9 +969,29 @@ impl Server {
                     crate::federation::query_hubs(&fed, &self.identity, idx, room).await
                 }
             };
+            let rtt = started.elapsed().as_millis().min(u64::MAX as u128) as u64;
+            {
+                let mut health = self.peer_health.lock().await;
+                let h = health.entry(key.clone()).or_default();
+                match &res {
+                    Ok(ads) => {
+                        h.online = true;
+                        h.rtt_ms = rtt;
+                        h.hubs = ads.len();
+                        h.error.clear();
+                    }
+                    Err(e) => {
+                        h.online = false;
+                        h.error = e.to_string();
+                    }
+                }
+            }
             match res {
                 Ok(ads) => all.push((idx, ads)),
-                Err(e) => eprintln!("[fed] list {} failed: {e}", idx),
+                Err(e) => {
+                    eprintln!("[fed] list {} failed: {e}", idx);
+                    self.note(format!("peer {key} query failed: {e}"));
+                }
             }
         }
         let avoid: Vec<u64> = self.hubs.read().await.keys().copied().collect();
@@ -674,9 +1121,10 @@ impl Server {
         let mut id = 0u64;
         while id == 0 || hubs.contains_key(&id) { id = self.rand64(); }
         let (tx, mut rx) = mpsc::channel::<Vec<u8>>(16);
-        hubs.insert(id, Hub { id, room, link_proto, code, info, out: tx, joins: 0 });
+        hubs.insert(id, Hub { id, room, link_proto, code, info, out: tx, joins: 0, created: Instant::now() });
         if has_code { codes.insert(code, id); }
         drop(hubs); drop(codes);
+        self.note(format!("hub {id:016x} up (room {}, link {link_proto})", p::room_name(&room)));
 
         write_frame_owned(&mut writer, &p::frame(p::T_HOSTED, &[&id.to_le_bytes()])).await?;
         let ping = self.cfg.ping_every;
@@ -704,12 +1152,13 @@ impl Server {
         }
         if let Some(h) = self.hubs.write().await.remove(&id) {
             if has_code { self.codes.lock().await.remove(&h.code); }
+            self.note(format!("hub {id:016x} down (room {})", p::room_name(&h.room)));
         }
         Ok(())
     }
 
     async fn federation_game(self: Arc<Self>, mut stream: TcpStream, hello: Vec<u8>) -> std::io::Result<()> {
-        let allow = self.cfg.allow.clone();
+        let allow = self.allow_snapshot().await;
         let Ok(peer_id) = crate::federation::server_auth(&mut stream, &self.identity, &allow, &hello, &self.cfg.federation_name, &self.cfg.advertise).await else {
             return Ok(());
         };
@@ -844,7 +1293,12 @@ impl Server {
         reg.extend_from_slice(&remote_pair.to_le_bytes());
         reg.extend_from_slice(&remote_secret.to_le_bytes());
         let _ = self.udp.send_to(&reg, peer_udp).await;
-        let _ = tokio::io::copy_bidirectional(&mut player, &mut stream).await;
+        self.federated_joins.fetch_add(1, Ordering::Relaxed);
+        self.note(format!("federated join hub {:016x} via peer {}", remote.ad.hub_id, remote.peer));
+        let counter = Arc::clone(&self.federated_bytes);
+        let mut counted_player = Counted::new(player, Arc::clone(&counter));
+        let mut counted_remote = Counted::new(stream, counter);
+        let _ = tokio::io::copy_bidirectional(&mut counted_player, &mut counted_remote).await;
         self.bridges.lock().await.remove(&local_pair);
         self.bridge_by_remote.lock().await.remove(&(remote_pair, remote_secret));
         Ok(())
@@ -900,6 +1354,7 @@ impl Server {
         let mut host = host;
         write_frame_async(&mut host, &p::frame(p::T_SPLICED, &[&pair_id.to_le_bytes(), &secrets[0].to_le_bytes()])).await?;
         write_frame_async(&mut player, &p::frame(p::T_SPLICED, &[&pair_id.to_le_bytes(), &secrets[1].to_le_bytes()])).await?;
+        self.note(format!("join hub {id:016x} (room {})", p::room_name(&room)));
         let _ = tokio::io::copy_bidirectional(&mut host, &mut player).await;
         self.pairs.lock().await.remove(&pair_id);
         if let Some(h) = self.hubs.write().await.get_mut(&id) { h.joins = h.joins.saturating_sub(1); }
@@ -1756,6 +2211,60 @@ where S: tokio::io::AsyncWrite + Unpin {
 
 fn ipv4(a: &SocketAddr) -> Option<std::net::Ipv4Addr> {
     match a.ip() { std::net::IpAddr::V4(ip) => Some(ip), _ => None }
+}
+
+fn log_stamp() -> String {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    format!("{:02}:{:02}:{:02}", (secs / 3600) % 24, (secs / 60) % 60, secs % 60)
+}
+
+fn random_token() -> String {
+    use rand::RngCore;
+    let mut b = [0u8; 12];
+    rand::rngs::OsRng.fill_bytes(&mut b);
+    crate::identity::hex_bytes(&b)
+}
+
+/// Passes bytes through while counting them (federated relay traffic).
+struct Counted<T> {
+    inner: T,
+    bytes: Arc<AtomicU64>,
+}
+
+impl<T> Counted<T> {
+    fn new(inner: T, bytes: Arc<AtomicU64>) -> Self {
+        Self { inner, bytes }
+    }
+}
+
+impl<T: AsyncRead + Unpin> AsyncRead for Counted<T> {
+    fn poll_read(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<std::io::Result<()>> {
+        let before = buf.filled().len();
+        let out = Pin::new(&mut self.inner).poll_read(cx, buf);
+        if let Poll::Ready(Ok(())) = &out {
+            let n = buf.filled().len().saturating_sub(before) as u64;
+            self.bytes.fetch_add(n, Ordering::Relaxed);
+        }
+        out
+    }
+}
+
+impl<T: AsyncWrite + Unpin> AsyncWrite for Counted<T> {
+    // Reads are counted: every relayed byte is read once from its source.
+    fn poll_write(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<std::io::Result<usize>> {
+        Pin::new(&mut self.inner).poll_write(cx, buf)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
 }
 
 fn parse_path(payload: &[u8], mut at: usize) -> Vec<String> {

@@ -62,6 +62,12 @@ pub const NI_ADV: usize = 0x26C;
 pub const ADV_MAX: usize = 0x180;
 pub const MAX_NODES: u8 = 8;
 
+/// MHGU's advertise data: u16 passcode at 0xC0, 0xFFFF = none, else the 4-digit code in bits 0-14
+/// and bit 15 set when it applies to everyone (clear: everyone but friends).
+pub const ADV_PASSCODE: usize = 0xC0;
+/// ... and 0xFF at 0x1C in a Hunter Search network (hubs have 1 there).
+pub const ADV_HUNT_SEARCH: usize = 0x1C;
+
 // ---- MHGF v3 ----
 pub const FED_MAGIC: &[u8; 4] = b"MHGF";
 pub const FED_VERSION3: u16 = 3;
@@ -194,6 +200,49 @@ pub fn room_from_key(key: &str) -> [u8; 16] {
     h.update(key.as_bytes());
     room.copy_from_slice(&h.finalize()[..16]);
     room
+}
+
+/// Android's public room: the key "public-phone" (`runtime/net/ldn.c` lobby_header).
+pub fn phone_room() -> [u8; 16] {
+    static ROOM: std::sync::OnceLock<[u8; 16]> = std::sync::OnceLock::new();
+    *ROOM.get_or_init(|| room_from_key("public-phone"))
+}
+
+/// "public", "phone" or "key" as the status API names a room.
+pub fn room_name(room: &[u8; 16]) -> &'static str {
+    if *room == [0u8; 16] {
+        "public"
+    } else if *room == phone_room() {
+        "phone"
+    } else {
+        "key"
+    }
+}
+
+/// The passcode a hub asks for, if it is passcoded.
+pub fn passcode(info: &[u8]) -> Option<u16> {
+    if info.len() < NI_ADV + ADV_PASSCODE + 2 {
+        return None;
+    }
+    let adv_len = u16::from_le_bytes([info[NI_ADV_SIZE], info[NI_ADV_SIZE + 1]]) as usize;
+    if adv_len < ADV_PASSCODE + 2 {
+        return None;
+    }
+    let code = u16::from_le_bytes([info[NI_ADV + ADV_PASSCODE], info[NI_ADV + ADV_PASSCODE + 1]]);
+    if code == 0xFFFF {
+        None
+    } else {
+        Some(code)
+    }
+}
+
+/// A Hunter Search network (2 players, 0xFF at advertise byte 0x1C), not a hub.
+pub fn hunter_search(info: &[u8]) -> bool {
+    if info.len() < NI_ADV + ADV_HUNT_SEARCH + 1 {
+        return false;
+    }
+    let adv_len = u16::from_le_bytes([info[NI_ADV_SIZE], info[NI_ADV_SIZE + 1]]) as usize;
+    info[NI_NODE_MAX] == 2 && adv_len > ADV_HUNT_SEARCH && info[NI_ADV + ADV_HUNT_SEARCH] == 0xFF
 }
 
 pub fn friend_id(secret: &[u8]) -> [u8; FRIEND_LEN] {
@@ -564,6 +613,25 @@ mod tests {
         let sig = a.sign(&[b"hello"]);
         assert!(Identity::verify(&a.public, &[b"hello"], &sig));
         assert!(!Identity::verify(&a.public, &[b"other"], &sig));
+    }
+
+    #[test]
+    fn passcode_and_hunter_search_fields() {
+        let mut i = info(1);
+        assert_eq!(passcode(&i), None);
+        assert!(!hunter_search(&i));
+        i[NI_ADV_SIZE..NI_ADV_SIZE + 2].copy_from_slice(&((ADV_PASSCODE + 2) as u16).to_le_bytes());
+        i[NI_ADV + ADV_PASSCODE..NI_ADV + ADV_PASSCODE + 2].copy_from_slice(&0x1234u16.to_le_bytes());
+        assert_eq!(passcode(&i), Some(0x1234));
+        i[NI_ADV + ADV_PASSCODE..NI_ADV + ADV_PASSCODE + 2].copy_from_slice(&0xFFFFu16.to_le_bytes());
+        assert_eq!(passcode(&i), None);
+
+        i[NI_NODE_MAX] = 2;
+        i[NI_ADV_SIZE..NI_ADV_SIZE + 2].copy_from_slice(&((ADV_HUNT_SEARCH + 1) as u16).to_le_bytes());
+        i[NI_ADV + ADV_HUNT_SEARCH] = 0xFF;
+        assert!(hunter_search(&i));
+        assert_eq!(room_name(&phone_room()), "phone");
+        assert_eq!(room_name(&[0u8; 16]), "public");
     }
 
     #[test]
