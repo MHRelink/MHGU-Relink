@@ -23,6 +23,8 @@ async fn main() -> std::io::Result<()> {
             "-advertise" => cfg.advertise = arg(&mut args, "-advertise"),
             "-federation-allow" => cfg.allow.push(arg(&mut args, "-federation-allow")),
             "-federation-auto" => cfg.auto = true,
+            "-federation-transitive" => cfg.transitive = arg(&mut args, "-federation-transitive").parse().unwrap(),
+            "-federation-presence" => cfg.federation_presence = arg(&mut args, "-federation-presence") != "off",
             "-federate" => {
                 let v = arg(&mut args, "-federate");
                 let mut it = v.splitn(3, ',');
@@ -32,7 +34,7 @@ async fn main() -> std::io::Result<()> {
                 cfg.peers.push(Peer { addr, id, name, control: String::new() });
             }
             "-h" | "--help" => {
-                println!("mhgu-hub (Rust, MHGF v3) -addr :39510 -control :39514 -identity FILE\n  -federate ADDR,ID[,NAME]  -federation-allow ID  -federation-auto");
+                println!("mhgu-hub (Rust, MHGF v3) -addr :39510 -control :39514 -identity FILE\n  -federate ADDR,ID[,NAME]  -federation-allow ID  -federation-auto\n  -federation-transitive N  -federation-presence on|off  -advertise HOST:PORT");
                 return Ok(());
             }
             other => {

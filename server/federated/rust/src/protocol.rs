@@ -206,6 +206,122 @@ pub fn friend_id(secret: &[u8]) -> [u8; FRIEND_LEN] {
     id
 }
 
+/// A friend-request name as the game sent it: valid UTF-8, no control characters, at most 32 bytes
+/// and cut at a whole character.
+pub fn clean_name(raw: &[u8]) -> String {
+    let mut s = String::new();
+    for c in String::from_utf8_lossy(raw).chars() {
+        if c < ' ' || c == '\u{7f}' {
+            continue;
+        }
+        if s.len() + c.len_utf8() > FRIEND_NAME_MAX {
+            break;
+        }
+        s.push(c);
+    }
+    s
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct PresenceUpdate {
+    pub id: [u8; FRIEND_LEN],
+    pub state: u8,
+    pub code: [u8; CODE_LEN],
+    pub friends: Vec<[u8; FRIEND_LEN]>,
+    pub removed: Vec<[u8; FRIEND_LEN]>,
+    pub name: String,
+    pub origin: String,
+    pub hops: u8,
+    pub gone: bool,
+}
+
+pub fn encode_presence_updates(items: &[PresenceUpdate], ext: bool) -> Vec<u8> {
+    let items = &items[..items.len().min(65535)];
+    let mut out = Vec::new();
+    out.extend_from_slice(&(items.len() as u16).to_le_bytes());
+    for u in items {
+        out.extend_from_slice(&u.id);
+        out.push(u.state);
+        out.extend_from_slice(&u.code);
+        let nf = u.friends.len().min(FRIEND_MAX);
+        out.push(nf as u8);
+        for f in &u.friends[..nf] { out.extend_from_slice(f); }
+        let nr = u.removed.len().min(FRIEND_MAX);
+        out.push(nr as u8);
+        for f in &u.removed[..nr] { out.extend_from_slice(f); }
+        let name = u.name.as_bytes();
+        let nb = &name[..name.len().min(FRIEND_NAME_MAX)];
+        out.push(nb.len() as u8);
+        out.extend_from_slice(nb);
+        if ext {
+            let ob = u.origin.as_bytes();
+            let ob = &ob[..ob.len().min(255)];
+            out.push(ob.len() as u8);
+            out.extend_from_slice(ob);
+            out.push(u.hops);
+            out.push(if u.gone { 1 } else { 0 });
+        }
+    }
+    out
+}
+
+pub fn parse_presence_updates(p: &[u8], ext: bool) -> Vec<PresenceUpdate> {
+        if p.len() < 2 { return Vec::new(); }
+    let n = u16::from_le_bytes([p[0], p[1]]) as usize;
+    let mut at = 2usize;
+    let mut out = Vec::new();
+    for _ in 0..n {
+        if at + FRIEND_LEN + 1 + CODE_LEN + 1 > p.len() { break; }
+        let mut id = [0u8; FRIEND_LEN];
+        id.copy_from_slice(&p[at..at + FRIEND_LEN]); at += FRIEND_LEN;
+        let state = p[at]; at += 1;
+        let mut code = [0u8; CODE_LEN];
+        code.copy_from_slice(&p[at..at + CODE_LEN]); at += CODE_LEN;
+        let nf = p[at] as usize; at += 1;
+        if nf > FRIEND_MAX || at + nf * FRIEND_LEN + 1 > p.len() { break; }
+        let mut friends = Vec::with_capacity(nf);
+        for _ in 0..nf {
+            let mut f = [0u8; FRIEND_LEN];
+            f.copy_from_slice(&p[at..at + FRIEND_LEN]); at += FRIEND_LEN;
+            friends.push(f);
+        }
+        let nr = p[at] as usize; at += 1;
+        if nr > FRIEND_MAX || at + nr * FRIEND_LEN + 1 > p.len() { break; }
+        let mut removed = Vec::with_capacity(nr);
+        for _ in 0..nr {
+            let mut f = [0u8; FRIEND_LEN];
+            f.copy_from_slice(&p[at..at + FRIEND_LEN]); at += FRIEND_LEN;
+            removed.push(f);
+        }
+        let nl = p[at] as usize; at += 1;
+        if at + nl > p.len() { break; }
+        let name = clean_name(&p[at..at + nl]); at += nl;
+        let (mut origin, mut hops, mut gone) = (String::new(), 0u8, false);
+        if ext {
+            if at + 3 > p.len() { break; }
+            let ol = p[at] as usize; at += 1;
+            if at + ol + 2 > p.len() { break; }
+            origin = String::from_utf8_lossy(&p[at..at + ol]).into_owned(); at += ol;
+            hops = p[at]; at += 1;
+            gone = p[at] & 1 != 0; at += 1;
+        }
+        if id != [0u8; FRIEND_LEN] {
+            out.push(PresenceUpdate { id, state, code, friends, removed, name, origin, hops, gone });
+        }
+    }
+    out
+}
+
+pub fn punch_dkey(pair: u32, secret: u64) -> u64 {
+    let mut h = Sha256::new();
+    h.update(b"MHGU federation direct:");
+    h.update(&pair.to_le_bytes());
+    h.update(&secret.to_le_bytes());
+    let d = h.finalize();
+    let v = u64::from_le_bytes(d[..8].try_into().unwrap());
+    if v == 0 { 1 } else { v }
+}
+
 // ---- signed advertisements ------------------------------------------------
 
 #[derive(Clone, Debug)]
