@@ -54,6 +54,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("-federation-presence", nargs="?", const="true", default="true",
                    help="share online friends with peers (default on)")
     p.add_argument("-federation-transitive", default="0", help="advertise hubs up to N extra hops away")
+    p.add_argument("-federation-auto", action="store_true",
+                   help="automatically federate with peers introduced by configured peers")
+    p.add_argument("-federation-auto-max", type=int, default=64, help="most peers -federation-auto may add")
     return p
 
 
@@ -63,7 +66,7 @@ def config_from_args(args) -> Config:
                  "list_search_max", "bandwidth", "max_presence", "presence_ttl", "min_proto", "max_proto",
                  "separate_phones", "verbose", "web", "web_token", "web_dir", "key", "identity_file",
                  "federation_state", "advertise", "federation_token", "federation_name", "discover_lan",
-                 "federation_presence"):
+                 "federation_presence", "federation_auto", "federation_auto_max"):
         if hasattr(args, attr):
             setattr(cfg, attr, getattr(args, attr))
     cfg.identity_file = args.identity
@@ -116,6 +119,8 @@ async def run(cfg: Config):
         print("mhgu-hub: federation presence off: friends' online states stay local")
     if cfg.federation_transitive:
         print(f"mhgu-hub: transitive hub advertisements up to {cfg.federation_transitive} hop(s)")
+    if cfg.federation_auto:
+        print(f"mhgu-hub: automatic federation on: peers introduced by peers up to {cfg.federation_auto_max} server(s)")
     if cfg.federate:
         print(f"mhgu-hub: federating with {len(cfg.federate)} server(s); incoming federation "
               + ("on" if cfg.federation_token else "off (no -federation-token)"))

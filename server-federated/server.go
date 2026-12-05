@@ -189,6 +189,8 @@ type Config struct {
 	FederationState      string
 	FederationPresence   bool
 	FederationTransitive uint8
+	FederationAuto       bool // accept peers introduced by configured peers
+	FederationAutoMax    int  // cap on automatically added peers
 }
 
 func DefaultConfig() Config {
@@ -197,7 +199,7 @@ func DefaultConfig() Config {
 		ReqRate: 2, ReqBurst: 15, Bandwidth: 1 << 20, MaxPresence: 20000, HandshakeTime: 10 * time.Second,
 		PingEvery: 15 * time.Second, MaxProto: 100, LinkPoolLow: 3, LinkPoolHigh: 4, SeparatePhones: true,
 		Web: ":39511", PresenceTTL: presenceTTL, IdentityFile: "mhgu-hub.identity",
-		FederationState: "mhgu-hub.federation", FederationPresence: true,
+		FederationState: "mhgu-hub.federation", FederationPresence: true, FederationAutoMax: 64,
 	}
 }
 
@@ -497,6 +499,9 @@ func (s *Server) Serve() error {
 	}
 	if s.cfg.FederationPresence {
 		go s.presenceSupervisor()
+	}
+	if len(s.cfg.Federate) > 0 {
+		go s.peerGossip()
 	}
 	if s.cfg.DiscoverLAN {
 		go s.discovery()
@@ -1021,7 +1026,7 @@ func (s *Server) join(c *net.TCPConn, proto uint16, room [16]byte, id uint64, co
 		rh := s.fed.get(id)
 		s.mu.Unlock()
 		if rh != nil {
-			s.federatedJoin(c, *rh, room, proto, code, rh.hops, fedPlayer)
+			s.federatedJoin(c, *rh, room, proto, code, rh.hops, fedPlayer, -1)
 			return
 		}
 		sendError(c, errNotFound)
@@ -1394,7 +1399,7 @@ func (s *Server) serveUDP() {
 				query := n == udpQuerySize && string(buf[udpHeader:udpHeader+4]) == peerQuery
 				if query {
 					// The player's game asks for the host's address: tell the peer only that we asked.
-					s.startLocalPunch(bridgeKey{b.remote, b.remoteSecret}, b.local, b.localSecret, from)
+					s.startLocalPunch(bridgeKey{b.remote, b.remoteSecret}, b.local, b.localSecret, from, b.hops, b.peer)
 					continue
 				}
 				if n > udpHeader && b.up.take(float64(n)) {
@@ -1434,7 +1439,7 @@ func (s *Server) serveUDP() {
 		if query && p.fedPlayer {
 			// The host asked its own server: the pair's player side is another hub server.
 			if side == 0 && hostAddr != nil {
-				s.startLocalPunch(bridgeKey{p.id, p.secret[1]}, p.id, p.secret[0], hostAddr)
+				s.startLocalPunch(bridgeKey{p.id, p.secret[1]}, p.id, p.secret[0], hostAddr, 0, p.peer)
 			}
 			continue
 		}

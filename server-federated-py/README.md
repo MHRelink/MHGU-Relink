@@ -2,8 +2,8 @@
 
 本目录是 MHGU 大厅服务器的 Python 实现，独立于 `server/`（原版 Go）与 `server-federated/`（Go 联邦），
 实现同一套客户端协议和 **MHGF v1/v2** 联邦协议。玩家仍只连接自己的服务器；列表中出现对端 hub，
-加入时由本服代理，TCP 经两段中继；UDP 默认走两段中继，直连 peer 且双方游戏都开 Direct 时
-支持跨服打洞（双方服务器需互相 `-federate`）。
+加入时由本服代理，TCP 经两段中继；UDP 默认走两段中继，路径上的服务器互相 `-federate`
+且双方游戏都开 Direct 时支持跨服打洞（直连和传递链路都有效，失败回退中继）。
 
 - 协议规范：[`../docs/FEDERATION.md`](../docs/FEDERATION.md)
 - 其他实现：[`../server/`](../server)、[`../server-federated/`](../server-federated)、[`../mhgu-hub/`](../mhgu-hub)
@@ -64,6 +64,8 @@ mhgu-hub-py -addr :39510 -web :39511
 | `-federation-state` | `mhgu-hub.federation` | 管理页批准结果（空：不持久化） |
 | `-federation-presence` | `true` | 与 peer 同步好友在线状态 |
 | `-federation-transitive` | `0` | 传递广告的最大额外跳数（0：仅直连） |
+| `-federation-auto` | `false` | 自动加入已配置 peer 介绍的成员 |
+| `-federation-auto-max` | `64` | 自动加入的 peer 上限 |
 | `-discover-lan` | `false` | 局域网候选广播（只出候选，不自动加入） |
 | `-key` | 空 | 只服务该匹配键的房间 |
 | `-presence-ttl` | `90` | 好友在线状态保留秒数 |
@@ -81,7 +83,7 @@ mhgu-hub-py -addr :39510 -web :39511
 - TCP splice、UDP `MHGR` 中继、`MHGQ/MHGP` 打洞协商
 - MHGF v1（HMAC）和 v2（Ed25519）握手
 - 跨服 LIST / FIND / JOIN、两段 TCP/UDP 桥
-- 直连 peer 之间的跨服 UDP 打洞（`PUNCH_ASK`/`PUNCH_ADDR`，中继回退）
+- 跨服 UDP 打洞（`PUNCH_ASK`/`PUNCH_ADDR` 与传递版 `_EXT`，中继回退）
 - 好友在线状态双向同步、逐跳转发、tombstone
 - `-federation-transitive N` 传递广告/加入
 - `.well-known/mhgu-federation`、`/api/hubs`、最小管理页、LAN 候选
@@ -96,7 +98,7 @@ python3 -m unittest discover -s tests -t . -v
 ```
 
 覆盖：帧/房间/代码/好友 ID、客户端 HOST/LIST/JOIN/会话代码、TCP+UDP 中继、
-v1/v2 联邦列表与加入、三服传递加入、跨服 UDP 打洞、好友状态同步。
+v1/v2 联邦列表与加入、三服传递加入与直连、跨服 UDP 打洞、自动网格发现、好友状态同步。
 
 跨实现互操作已实测：
 

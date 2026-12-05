@@ -504,6 +504,11 @@ impl Server {
     }
 
     /// This server's `ed25519:<fingerprint>` identity.
+    /// Runs one peer-list exchange now (the background loop does this every 30 s).
+    pub fn gossip_once(&self) {
+        federation::gossip_once(&self.shared);
+    }
+
     /// Adds a federation peer at runtime (an admin-approved candidate or a test).
     pub fn add_peer(&self, peer: crate::config::Peer) {
         let token = self.shared.lock().unwrap().cfg.federation_token.clone();
@@ -561,6 +566,10 @@ impl Server {
         if self.shared.lock().unwrap().cfg.federation_presence {
             let shared = Arc::clone(&self.shared);
             thread::spawn(move || federation::presence_supervisor(shared));
+        }
+        if !self.shared.lock().unwrap().cfg.federate.is_empty() {
+            let shared = Arc::clone(&self.shared);
+            thread::spawn(move || federation::peer_gossip(shared));
         }
         if !self.shared.lock().unwrap().cfg.web.trim().is_empty() {
             let (addr, token) = {
@@ -773,7 +782,7 @@ fn handle(conn: TcpStream, shared: Arc<Mutex<Shared>>) {
                 join(c, &shared, hdr.link_proto, room, id, code, false, None);
             } else if let Some(hub) = remote {
                 let hops = hub.hops;
-                federated_join(c, &shared, hub, room, hdr.link_proto, code, hops, false);
+                federated_join(c, &shared, hub, room, hdr.link_proto, code, hops, false, None);
             } else {
                 let _ = send_error(&mut c, proto::ERR_NOT_FOUND);
             }
@@ -1087,6 +1096,7 @@ pub(super) fn federated_join(
     code: Option<&[u8]>,
     budget: u8,
     fed_player: bool,
+    src_peer: Option<usize>,
  ) {
     let (cfg, live, mut peer, name) = {
         let s = shared.lock().unwrap();
@@ -1154,7 +1164,7 @@ pub(super) fn federated_join(
         let mut pair = 0u32;
         // Direct UDP needs both games to know the same pair id. For a direct peer, reuse the
         // peer's pair id when it is free here; a collision keeps the legs distinct and relay-only.
-        if hub.hops == 0 && remote_pair != 0
+        if remote_pair != 0
             && !s.pairs.contains_key(&remote_pair) && !s.bridges.contains_key(&remote_pair)
         {
             pair = remote_pair;
@@ -1176,6 +1186,8 @@ pub(super) fn federated_join(
             peer_udp,
             bandwidth,
             fed_player,
+            if fed_player { src_peer } else { None },
+            hub.hops,
         ));
         s.bridge_by_remote.insert((remote_pair, remote_secret), pair);
         s.bridges.insert(pair, bridge);
@@ -2066,6 +2078,7 @@ fn serve_udp(udp: Arc<UdpSocket>, shared: Arc<Mutex<Shared>>) {
                         b.local,
                         b.local_secret,
                         from,
+                        b.hops,
                         Some(b.peer),
                     );
                     continue;
@@ -2116,6 +2129,7 @@ fn serve_udp(udp: Arc<UdpSocket>, shared: Arc<Mutex<Shared>>) {
                         id,
                         pair.secret[0],
                         host,
+                        0,
                         pair.fed_peer,
                     );
                 }

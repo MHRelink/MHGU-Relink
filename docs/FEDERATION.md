@@ -75,6 +75,9 @@ FED_ID_PREFIX   "ed25519:"
 | 50 | `PRESENCE_UPDATE_EXT` | 双向 | 带 origin/hops/tombstone 的增量 |
 | 51 | `PUNCH_ASK` | A→B | 本端游戏已请求直连（不带地址） |
 | 52 | `PUNCH_ADDR` | A→B | 本端游戏的 UDP 地址与共享直连密钥 |
+| 53 | `PUNCH_ASK_EXT` | A→B | 传递链路上的 `PUNCH_ASK`（带 hops/back） |
+| 54 | `PUNCH_ADDR_EXT` | A→B | 传递链路上的 `PUNCH_ADDR`（带 hops/back） |
+| 55 | `PEERS` | 双向 | 对端知道的 peer 列表（成员发现） |
 
 错误码沿用客户端协议：`1 NOT_FOUND`、`2 NO_ANSWER`、`3 BUSY`、`4 VERSION`、`5 BAD_REQ`、
 `6 CODE_TAKEN`、`7 FED_AUTH`。错误帧为 `ERROR`（20）+ `u32 code`。
@@ -259,7 +262,41 @@ PUNCH_ADDR: u32 pair | u64 player_secret | IPv4[4] | u16 port (BE) | u64 dkey
 **隐私：** 在双方都发过 `MHGQ` 之前不会发送任何地址；`PUNCH_ASK` 只暴露“对方开了 Direct”。
 控制消息走已认证的 MHGF 连接，对端必须已在 `-federation-allow` 中。
 
-**传递链路：** A→B→C 时两端 relay pair 不同（`pairA != pairC`），目前保持中继，不做端到端打洞。
+**传递链路：** A→B→C 时，每一跳在代理加入时都复用下一跳的 pair id，因此 A 的玩家侧和 C 的
+host 侧最终拿到同一个 relay pair。打洞消息用 `PUNCH_ASK_EXT`/`PUNCH_ADDR_EXT` 携带：
+
+```text
+ASK_EXT:  u32 pair | u64 player_secret | u8 hops | u8 back
+ADDR_EXT: u32 pair | u64 player_secret | IPv4[4] | u16 port (BE) | u64 dkey | u8 hops | u8 back
+```
+
+- `hops` 是向 origin 方向还剩的跳数，每经过一个中间服务器减 1；`back` 留给返回路径。
+- 中间服务器按 bridge key 判断方向（local ↔ remote），把消息转发到下一跳，不解析地址、不回答 MHGP。
+- **dkey 由 origin host 服务器决定**：玩家侧服务器在收到 origin 的 `ADDR` 之前不发送自己的
+  `ADDR`，拿到后采用同一个 dkey 再回传，避免两端同时生成不同的 key。
+- 任一跳 pair id 冲突或路径上仍有旧版服务器时，该对局回退到中继。
+
+### 6.2 成员发现（peer introductions / gossip）
+
+手工给每台服务器写地址和 id 不适合大规模联邦。每台服务器在认证连接上支持：
+
+```text
+PEERS:         (空) -> u32 count | count × (
+                 u8 id_len | id | u8 addr_len | addr | u8 name_len | name
+               )
+```
+
+- 启动后以及之后每 30 秒，向每个已配置 peer 请求一次 PEERS，得到它直接知道的成员。
+- 介绍来的成员先进入管理页的候选表（`.well-known` 之外不需要手工输入）。
+- `-federation-auto`（默认关闭）开启后，**由已配置 peer 介绍的成员会自动加入**：
+  写入 `-federate` 与 `-federation-allow`（v2 id 或 v1 共享 token）、建立连接，并保存到
+  `-federation-state`；上限 `-federation-auto-max`（默认 64）。
+- 只需给每台服务器配置**一个种子服务器**；种子把新成员介绍出去，新成员再继续介绍自己的
+  peer，最终形成网状联邦。双方都开启 auto 时才能互相加入。
+- 自动加入的成员同样参与直连打洞（互相成为直连 peer 后，A-C 不必再走 B）。
+
+安全：介绍本身没有独立签名，信任来自“已认证的已配置 peer”。自动模式只应对可信的联邦网络
+开启，并保持 `-federation-auto-max` 合理；关闭时只显示候选，需管理员 Approve。
 
 ## 7. 好友在线（PRESENCE）
 
@@ -408,12 +445,13 @@ python3 -m mhgu_hub -addr :39510 -web :39511 -identity mhgu-hub.identity \
 | MHGF v2 Ed25519 | — | ✅ | ✅ | ✅ |
 | LIST / FIND / JOIN 代理 | — | ✅ | ✅ | ✅ |
 | UDP 前缀桥 | — | ✅ | ✅ | ✅ |
-| 直连 peer 跨服 UDP 打洞 | — | ✅ | ✅ | ✅ |
-| 传递链路 UDP（中继） | — | ✅ | ✅ | ✅ |
+| 跨服 UDP 打洞（直连与传递） | — | ✅ | ✅ | ✅ |
+| 自动成员发现 / 网格联邦 | — | ✅ | ✅ | ✅ |
 | PRESENCE 同步 / 转发 | — | ✅ | ✅ | ✅ |
 | 传递广告 / 传递加入 | — | ✅ | ✅ | ✅ |
 | LAN 候选嗅探 | — | ✅ | ✅ | ✅ |
 | well-known / 管理页 | — | ✅ | ✅ | ✅ |
 
 互操作测试覆盖 Go↔Rust、Go↔Python、Python↔Rust 的 v1/v2 双向 LIST、JOIN、TCP 和 UDP
-（见 `server-federated/federation_test.go`、`server-federated-py/tests/` 与本仓库的 Rust 测试）。
+（见 `server-federated/federation_test.go`、`server-federated-py/tests/` 与本仓库的 Rust 测试），
+包括三服传递直连和自动网格发现。

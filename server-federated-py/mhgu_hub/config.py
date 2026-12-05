@@ -75,6 +75,8 @@ class Config:
     federation_state: str = "mhgu-hub.federation"
     federation_presence: bool = True
     federation_transitive: int = 0
+    federation_auto: bool = False
+    federation_auto_max: int = 64
     settings_file: str = ""
 
     def settings(self) -> Settings:

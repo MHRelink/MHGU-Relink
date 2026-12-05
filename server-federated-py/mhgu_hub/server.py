@@ -203,6 +203,8 @@ class Server:
             self.tasks.append(asyncio.create_task(self.fed.presence_supervisor()))
         if self.cfg.discover_lan:
             self.tasks.append(asyncio.create_task(self.fed.discovery()))
+        if self.cfg.federate:
+            self.tasks.append(asyncio.create_task(self.fed.gossip_loop()))
         return self
 
     @property
@@ -212,7 +214,6 @@ class Server:
     async def close(self):
         if self.tcp_server:
             self.tcp_server.close()
-            await self.tcp_server.wait_closed()
         if self.udp_transport:
             self.udp_transport.close()
         for task in self.tasks + self.fed._presence_tasks:
@@ -220,6 +221,12 @@ class Server:
         await asyncio.gather(*self.tasks, *self.fed._presence_tasks, return_exceptions=True)
         for hub in list(self.hubs.values()):
             hub.writer.close()
+        if self.tcp_server:
+            # 3.12+ waits for active connections; they were closed above/with the tasks.
+            try:
+                await asyncio.wait_for(self.tcp_server.wait_closed(), 2)
+            except asyncio.TimeoutError:
+                pass
 
     # ---- logging and limits ---------------------------------------------
 
@@ -781,7 +788,7 @@ class Server:
                 if len(data) == P.UDP_QUERY_SIZE and data[P.UDP_HEADER : P.UDP_HEADER + 4] == P.PEER_QUERY:
                     # The player's game asks for the host's address: tell the peer only that we asked.
                     self.fed.start_local_punch((bridge.remote, bridge.remote_secret), bridge.local,
-                                               bridge.local_secret, addr)
+                                               bridge.local_secret, addr, bridge.hops, bridge.peer)
                     return
                 if len(data) > P.UDP_HEADER and bridge.up.take(len(data)):
                     out = self._prefix(bridge.remote, bridge.remote_secret) + data[P.UDP_HEADER :]
@@ -800,7 +807,7 @@ class Server:
         if query and pair.fed_player:
             # The host asked its own server: the pair's player side is another hub server.
             if side == 0 and pair.addrs[0] is not None:
-                self.fed.start_local_punch((pair.id, pair.secrets[1]), pair.id, pair.secrets[0], pair.addrs[0])
+                self.fed.start_local_punch((pair.id, pair.secrets[1]), pair.id, pair.secrets[0], pair.addrs[0], 0, pair.peer)
             return
         to = pair.addrs[1 - side]
         both = pair.direct[0] and pair.direct[1]

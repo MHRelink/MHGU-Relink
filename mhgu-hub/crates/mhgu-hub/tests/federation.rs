@@ -203,6 +203,12 @@ fn transitive_advertisement_lists_and_joins_through_a_middle_server() {
         }];
     });
 
+    b._srv.add_peer(Peer {
+        addr: a.addr.to_string(), token: "tok".into(), name: "A".into(), key: String::new(),
+    });
+    c_srv._srv.add_peer(Peer {
+        addr: b.addr.to_string(), token: "tok".into(), name: "B".into(), key: String::new(),
+    });
     thread::sleep(Duration::from_millis(300));
     let hubs = list(&a, 0);
     assert_eq!(hubs.len(), 1, "A sees C's hub two hops away");
@@ -258,6 +264,47 @@ fn transitive_advertisement_lists_and_joins_through_a_middle_server() {
     host_udp.send_to(&dg, c_srv.addr).unwrap();
     let (n, _) = player_udp.recv_from(&mut buf).expect("player got the chained datagram");
     assert_eq!(&buf[..n], b"chain-down");
+
+    // Direct through the chain: every leg uses the same pair id; the origin host picks the key.
+    assert_eq!(local_pair, peer_pair, "all legs need one pair id for direct UDP");
+    let query = |pair: u32, secret: u64| {
+        let mut d = reg(pair, secret);
+        d.extend_from_slice(&proto::PEER_QUERY);
+        d.extend_from_slice(&[0u8; 12]);
+        d
+    };
+    player_udp.send_to(&query(local_pair, local_secret), a.addr).unwrap();
+    host_udp.send_to(&query(peer_pair, host_secret), c_srv.addr).unwrap();
+    let read_answer = |s: &UdpSocket| {
+        let mut b = [0u8; 64];
+        loop {
+            let (n, _) = s.recv_from(&mut b).expect("transitive direct answer");
+            if n == proto::PEER_MSG_SIZE && b[..4] == proto::PEER_ANSWER {
+                let pair = u32::from_le_bytes(b[4..8].try_into().unwrap());
+                let secret = u64::from_le_bytes(b[8..16].try_into().unwrap());
+                let addr = SocketAddr::from(([b[16], b[17], b[18], b[19]],
+                                              u16::from_be_bytes([b[20], b[21]])));
+                let dkey = u64::from_le_bytes(b[24..32].try_into().unwrap());
+                return (pair, secret, addr, dkey);
+            }
+        }
+    };
+    let pa = read_answer(&player_udp);
+    let ha = read_answer(&host_udp);
+    assert_eq!((pa.0, pa.1), (local_pair, local_secret));
+    assert_eq!((ha.0, ha.1), (peer_pair, host_secret));
+    assert_ne!(pa.3, 0);
+    assert_eq!(pa.3, ha.3, "both ends of a chained direct get the same key");
+    let mut up = reg(local_pair, pa.3);
+    up.extend_from_slice(b"chain direct up");
+    player_udp.send_to(&up, pa.2).unwrap();
+    let (n, _) = host_udp.recv_from(&mut buf).expect("host got chained direct");
+    assert_eq!(&buf[proto::UDP_HEADER..n], b"chain direct up");
+    let mut down = reg(peer_pair, ha.3);
+    down.extend_from_slice(b"chain direct down");
+    host_udp.send_to(&down, ha.2).unwrap();
+    let (n, _) = player_udp.recv_from(&mut buf).expect("player got chained direct");
+    assert_eq!(&buf[proto::UDP_HEADER..n], b"chain direct down");
 }
 
 #[test]
@@ -1103,4 +1150,43 @@ fn federated_direct_udp_hole_punching() {
     let (n, _) = player_udp.recv_from(&mut buf).expect("player direct datagram");
     assert_eq!(&buf[proto::UDP_HEADER..n], b"direct down");
     joined.player.set_read_timeout(Some(Duration::from_secs(1))).ok();
+}
+
+#[test]
+fn auto_mesh_discovers_peers_through_a_seed() {
+    let b = start(|c| {
+        c.federation_token = "tok".into();
+        c.federation_name = "B".into();
+        c.federation_auto = true;
+    });
+    let a = start(|c| {
+        c.federation_token = "tok".into();
+        c.federation_name = "A".into();
+        c.federation_auto = true;
+        c.federate = vec![Peer { addr: b.addr.to_string(), token: "tok".into(), name: "B".into(), key: String::new() }];
+    });
+    let c = start(|c| {
+        c.federation_token = "tok".into();
+        c.federation_name = "C".into();
+        c.federation_auto = true;
+        c.federate = vec![Peer { addr: b.addr.to_string(), token: "tok".into(), name: "B".into(), key: String::new() }];
+    });
+    b._srv.add_peer(Peer { addr: a.addr.to_string(), token: "tok".into(), name: "A".into(), key: String::new() });
+    b._srv.add_peer(Peer { addr: c.addr.to_string(), token: "tok".into(), name: "C".into(), key: String::new() });
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        a._srv.gossip_once();
+        c._srv.gossip_once();
+        let (mut host_conn, _) = host(&c, 0, 71, None);
+        let hubs = list(&a, 0);
+        if hubs.len() == 1 {
+            let _ = host_conn.shutdown(std::net::Shutdown::Both);
+            return;
+        }
+        let _ = host_conn.shutdown(std::net::Shutdown::Both);
+        if std::time::Instant::now() > deadline {
+            panic!("auto mesh did not form: A lists {} hubs", hubs.len());
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
 }

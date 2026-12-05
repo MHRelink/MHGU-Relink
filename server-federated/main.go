@@ -51,6 +51,8 @@ func main() {
 	flag.StringVar(&cfg.FederationToken, "federation-token", cfg.FederationToken, "accept federation from servers that prove this shared token (v1)")
 	flag.StringVar(&cfg.FederationName, "federation-name", cfg.FederationName, "our name in peers' logs")
 	flag.BoolVar(&cfg.FederationPresence, "federation-presence", cfg.FederationPresence, "share online friends with peers")
+	flag.BoolVar(&cfg.FederationAuto, "federation-auto", cfg.FederationAuto, "automatically federate with peers introduced by configured peers")
+	flag.IntVar(&cfg.FederationAutoMax, "federation-auto-max", cfg.FederationAutoMax, "most peers -federation-auto may add")
 	flag.BoolVar(&cfg.DiscoverLAN, "discover-lan", cfg.DiscoverLAN, "announce/collect LAN federation candidates (never auto-join)")
 	var federate, allow multiFlag
 	flag.Var(&federate, "federate", "peer: ADDR[,TOKEN_OR_ID[,NAME]] (repeatable)")
@@ -140,6 +142,9 @@ func main() {
 	}
 	if cfg.FederationTransitive > 0 {
 		log.Printf("transitive hub advertisements up to %d hop(s)", cfg.FederationTransitive)
+	}
+	if cfg.FederationAuto {
+		log.Printf("automatic federation on: peers introduced by peers up to %d server(s)", cfg.FederationAutoMax)
 	}
 	if len(cfg.Federate) > 0 {
 		log.Printf("federating with %d server(s); incoming federation %s", len(cfg.Federate), map[bool]string{true: "on", false: "off (no -federation-token)"}[cfg.FederationToken != ""])

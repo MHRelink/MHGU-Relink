@@ -339,6 +339,9 @@ func TestFederationTransitive(t *testing.T) {
 		c.FederationTransitive = 1
 		c.Federate = []Peer{{Addr: b.addr, Token: "tok", Name: "B"}}
 	})
+	// Direct punch needs every hop to know the next one.
+	b.s.addPeer(Peer{Addr: a.addr, Token: "tok", Name: "A"})
+	cSrv.s.addPeer(Peer{Addr: b.addr, Token: "tok", Name: "B"})
 
 	hubs := listFedHubs(t, a, 0)
 	if len(hubs) != 1 {
@@ -406,6 +409,70 @@ func TestFederationTransitive(t *testing.T) {
 	if err != nil || string(buf[:n]) != "chain down" {
 		t.Fatalf("player UDP read %q, %v", buf[:n], err)
 	}
+
+	// The same games can also punch directly through the chain: all legs use one pair id.
+	if localPair != peerPair {
+		t.Fatalf("transitive join used different pair ids (%08x/%08x): direct UDP cannot work", localPair, peerPair)
+	}
+	query := func(pair uint32, secret uint64) []byte {
+		q := append(relayPrefix(pair, secret), []byte(peerQuery)...)
+		return append(q, make([]byte, 12)...)
+	}
+	playerUDP.WriteToUDP(query(localPair, localSecret), a.s.udp.LocalAddr().(*net.UDPAddr))
+	hostUDP.WriteToUDP(query(peerPair, hostSecret), cSrv.s.udp.LocalAddr().(*net.UDPAddr))
+	type answer struct {
+		pair, secret uint64
+		addr         *net.UDPAddr
+		dkey         uint64
+	}
+	readAnswer := func(c *net.UDPConn) (uint32, uint64, *net.UDPAddr, uint64) {
+		t.Helper()
+		c.SetReadDeadline(time.Now().Add(10 * time.Second))
+		for {
+			b := make([]byte, 64)
+			n, _, err := c.ReadFromUDP(b)
+			if err != nil {
+				t.Fatalf("no transitive direct answer: %v", err)
+			}
+			if n != udpQuerySize || string(b[:4]) != peerAnswer {
+				continue
+			}
+			return binary.LittleEndian.Uint32(b[4:]), binary.LittleEndian.Uint64(b[8:]),
+				&net.UDPAddr{IP: net.IP(append([]byte{}, b[16:20]...)), Port: int(binary.BigEndian.Uint16(b[20:22]))},
+				binary.LittleEndian.Uint64(b[24:])
+		}
+	}
+	pp2, ps2, pa2, dk2 := readAnswer(playerUDP)
+	hp2, hs2, ha2, dk3 := readAnswer(hostUDP)
+	if pp2 != localPair || ps2 != localSecret || hp2 != peerPair || hs2 != hostSecret {
+		t.Fatalf("transitive direct answers use wrong pair/secret")
+	}
+	if dk2 == 0 || dk2 != dk3 {
+		t.Fatalf("transitive direct keys differ: %016x / %016x", dk2, dk3)
+	}
+	readDirect := func(c *net.UDPConn, wantPair uint32, wantDKey uint64, want string) {
+		t.Helper()
+		c.SetReadDeadline(time.Now().Add(5 * time.Second))
+		for {
+			n, _, err := c.ReadFromUDP(buf)
+			if err != nil {
+				t.Fatalf("no transitive direct datagram: %v", err)
+			}
+			if n == udpQuerySize && string(buf[:4]) == peerAnswer {
+				continue
+			}
+			if binary.LittleEndian.Uint32(buf[4:]) != wantPair || binary.LittleEndian.Uint64(buf[8:]) != wantDKey ||
+				string(buf[udpHeader:n]) != want {
+				t.Fatalf("transitive direct datagram %q, %v", buf[:n], err)
+			}
+			return
+		}
+	}
+	playerUDP.WriteToUDP(append(relayPrefix(localPair, dk2), []byte("chain direct up")...), pa2)
+	readDirect(hostUDP, peerPair, dk2, "chain direct up")
+	hostUDP.WriteToUDP(append(relayPrefix(peerPair, dk2), []byte("chain direct down")...), ha2)
+	readDirect(playerUDP, localPair, dk2, "chain direct down")
+	_ = answer{}
 }
 
 func pollPresenceTest(t *testing.T, addr string, secret byte, friends ...[friendLen]byte) byte {
@@ -458,5 +525,52 @@ func TestFederationPresence(t *testing.T) {
 			t.Fatalf("A never saw B's player (count %d)", count)
 		}
 		time.Sleep(250 * time.Millisecond)
+	}
+}
+
+func TestFederationAutoMesh(t *testing.T) {
+	b := startFedTest(t, func(c *Config) {
+		c.FederationToken = "tok"
+		c.FederationName = "B"
+		c.FederationAuto = true
+	})
+	a := startFedTest(t, func(c *Config) {
+		c.FederationToken = "tok"
+		c.FederationName = "A"
+		c.FederationAuto = true
+		c.Federate = []Peer{{Addr: b.addr, Token: "tok", Name: "B"}}
+	})
+	cSrv := startFedTest(t, func(c *Config) {
+		c.FederationToken = "tok"
+		c.FederationName = "C"
+		c.FederationAuto = true
+		c.Federate = []Peer{{Addr: b.addr, Token: "tok", Name: "B"}}
+	})
+	b.s.addPeer(Peer{Addr: a.addr, Token: "tok", Name: "A"})
+	b.s.addPeer(Peer{Addr: cSrv.addr, Token: "tok", Name: "C"})
+
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		a.s.gossipOnce()
+		cSrv.s.gossipOnce()
+		a.s.mu.Lock()
+		an := len(a.s.fed.peers)
+		a.s.mu.Unlock()
+		cSrv.s.mu.Lock()
+		cn := len(cSrv.s.fed.peers)
+		cSrv.s.mu.Unlock()
+		if an >= 2 && cn >= 2 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("auto mesh did not form: A has %d peers, C has %d", an, cn)
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	host, _ := hostFedHub(t, cSrv, 0, 51)
+	defer host.Close()
+	hubs := listFedHubs(t, a, 0)
+	if len(hubs) != 1 {
+		t.Fatalf("A lists %d hubs after auto mesh, want 1", len(hubs))
 	}
 }

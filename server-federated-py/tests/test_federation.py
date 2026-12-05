@@ -194,6 +194,9 @@ class FederationTests(unittest.IsolatedAsyncioTestCase):
             setattr(cfg, "federate", [Peer(f"{b.addr[0]}:{b.addr[1]}", token="tok", name="B")]),
         ))
         try:
+            # Direct punch needs every hop to know the next one.
+            b.fed.add_peer(Peer(f"{a.addr[0]}:{a.addr[1]}", token="tok", name="A"))
+            c.fed.add_peer(Peer(f"{b.addr[0]}:{b.addr[1]}", token="tok", name="B"))
             host, _ = await host_hub(c, session=41)
             try:
                 hubs = await list_hubs(a)
@@ -203,6 +206,8 @@ class FederationTests(unittest.IsolatedAsyncioTestCase):
                 await player.writer.drain()
                 self.assertEqual(await attach.reader.readexactly(5), b"chain")
                 await udp_roundtrip(a, c, player_pair, host_pair)
+                self.assertEqual(player_pair[0], host_pair[0], "all legs need one pair id")
+                await direct_roundtrip(a, c, player_pair, host_pair)
                 await player.close()
                 await attach.close()
             finally:
@@ -231,6 +236,37 @@ class FederationTests(unittest.IsolatedAsyncioTestCase):
         finally:
             await a.close()
             await b.close()
+
+    async def test_auto_mesh_discovers_peers(self):
+        b = await start(lambda c: (setattr(c, "federation_token", "tok"), setattr(c, "federation_name", "B"),
+                                   setattr(c, "federation_auto", True)))
+        a = await start(lambda c: (setattr(c, "federation_token", "tok"), setattr(c, "federation_name", "A"),
+                                   setattr(c, "federation_auto", True),
+                                   setattr(c, "federate", [Peer(f"{b.addr[0]}:{b.addr[1]}", token="tok", name="B")])))
+        c = await start(lambda c: (setattr(c, "federation_token", "tok"), setattr(c, "federation_name", "C"),
+                                   setattr(c, "federation_auto", True),
+                                   setattr(c, "federate", [Peer(f"{b.addr[0]}:{b.addr[1]}", token="tok", name="B")])))
+        try:
+            b.fed.add_peer(Peer(f"{a.addr[0]}:{a.addr[1]}", token="tok", name="A"))
+            b.fed.add_peer(Peer(f"{c.addr[0]}:{c.addr[1]}", token="tok", name="C"))
+            deadline = asyncio.get_running_loop().time() + 5
+            while True:
+                await a.fed.gossip_once()
+                await c.fed.gossip_once()
+                if len(a.fed.peers) >= 2 and len(c.fed.peers) >= 2:
+                    break
+                if asyncio.get_running_loop().time() > deadline:
+                    self.fail(f"auto mesh did not form: A={len(a.fed.peers)} C={len(c.fed.peers)}")
+                await asyncio.sleep(0.1)
+            host, _ = await host_hub(c, session=71)
+            try:
+                self.assertEqual(len(await list_hubs(a)), 1)
+            finally:
+                await host.close()
+        finally:
+            await a.close()
+            await b.close()
+            await c.close()
 
 
 if __name__ == "__main__":

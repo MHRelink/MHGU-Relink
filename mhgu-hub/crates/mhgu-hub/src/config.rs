@@ -88,6 +88,10 @@ pub struct Config {
     pub federation_presence: bool,
     /// Extra hops for transitive hub advertisements (0 = direct peers only; joins still go through the chain).
     pub federation_transitive: u8,
+    /// Accept peers introduced by configured peers and add them automatically.
+    pub federation_auto: bool,
+    /// Cap on peers -federation-auto may add.
+    pub federation_auto_max: usize,
     /// Optional settings file for the four live settings (read at startup and on SIGHUP).
     pub settings_file: String,
 }
@@ -129,6 +133,8 @@ impl Default for Config {
             federation_state: String::new(),
             federation_presence: true,
             federation_transitive: 0,
+            federation_auto: false,
+            federation_auto_max: 64,
             settings_file: String::new(),
         }
     }

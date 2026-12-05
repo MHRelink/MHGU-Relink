@@ -50,6 +50,9 @@ fn main() -> ExitCode {
     if cfg.federation_transitive > 0 {
         println!("mhgu-hub: transitive hub advertisements up to {} hop(s)", cfg.federation_transitive);
     }
+    if cfg.federation_auto {
+        println!("mhgu-hub: automatic federation on: peers introduced by peers up to {} server(s)", cfg.federation_auto_max);
+    }
     if !cfg.federate.is_empty() {
         let names: Vec<String> = cfg.federate.iter().map(|p| if p.name.is_empty() { p.addr.clone() } else { p.name.clone() }).collect();
         println!(
@@ -244,6 +247,11 @@ fn parse_args() -> Config {
                 let v = args.next().unwrap_or_default();
                 cfg.discover_lan = v == "lan" || v == "on";
             }
+            "-federation-auto" => cfg.federation_auto = true,
+            a if a.starts_with("-federation-auto=") => {
+                cfg.federation_auto = !matches!(&a["-federation-auto=".len()..], "false" | "0" | "off");
+            }
+            "-federation-auto-max" => cfg.federation_auto_max = number(&mut args, "-federation-auto-max"),
             "-federation-transitive" => {
                 cfg.federation_transitive = match args.next().as_deref() {
                     Some("off") | Some("0") | None => 0,
@@ -360,6 +368,8 @@ Usage: mhgu-hub [options]\n\
   -federation-presence[=false]  share online friends with peers (default on)
 \
   -federation-transitive N  advertise hubs up to N hops away (default 0; joins relay through peers)
+  -federation-auto[=false]  federate with peers introduced by configured peers (default off)
+  -federation-auto-max N    most peers -federation-auto may add (default 64)
 \
   -h, --help            this help\n\
 \n\

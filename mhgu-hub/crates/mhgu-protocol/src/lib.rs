@@ -152,6 +152,11 @@ pub const T_FED_PRESENCE_UPDATE_EXT: u8 = 50;
 pub const T_FED_PUNCH_ASK: u8 = 51;  // u32 pair, u64 player-side secret
 /// The sender's local game UDP endpoint and the shared direct key (sent only after both asked).
 pub const T_FED_PUNCH_ADDR: u8 = 52; // u32 pair, u64 secret, IPv4[4], u16 port (BE), u64 direct key
+/// Transitive punch messages: the same payloads plus u8 hops, u8 back budget.
+pub const T_FED_PUNCH_ASK_EXT: u8 = 53;
+pub const T_FED_PUNCH_ADDR_EXT: u8 = 54;
+/// u32 count, count x (u8 id_len, id, u8 addr_len, addr, u8 name_len, name): introduced peers.
+pub const T_FED_PEERS: u8 = 55;
 /// What the two signatures in the identity handshake cover (then both public keys, both nonces and both ids).
 pub const FED_AUTH2_SALT: &[u8] = b"MHGU federation auth v2";
 /// The advertised server-id prefix.

@@ -61,6 +61,8 @@ Rust 与 Go 两个联邦实现可以互相加入联邦；v1（共享 token）和
 | `-federation-state` | `mhgu-hub.federation` | 管理页批准结果（空：不持久化） |
 | `-federation-presence` | `true` | 与 peer 同步好友在线状态 |
 | `-federation-transitive` | `0` | 传递广告的最大额外跳数（0：仅直连） |
+| `-federation-auto` | `false` | 自动加入已配置 peer 介绍的成员 |
+| `-federation-auto-max` | `64` | 自动加入的 peer 上限 |
 | `-discover-lan` | `false` | 监听/发送局域网候选广播（只出候选，不自动加入） |
 | `-key` | 空 | 只服务这个匹配键的房间 |
 | `-presence-ttl` | `90s` | 好友在线状态保留时间 |
@@ -78,7 +80,7 @@ Rust 与 Go 两个联邦实现可以互相加入联邦；v1（共享 token）和
 | `identity.go` | Ed25519 身份、`ed25519:` 指纹、十六进制工具 |
 | `web.go` | `.well-known/mhgu-federation`、`/api/hubs`、最小管理页 |
 | `main.go` | 参数、设置文件、启动 |
-| `federation_test.go` | 两服/三服联邦、v1/v2、TCP+UDP、跨服直连、presence 测试 |
+| `federation_test.go` | 两服/三服联邦、v1/v2、TCP+UDP、跨服直连（含传递）、自动网格、presence 测试 |
 | `server_test.go`, `server_v4_test.go` | 原版客户端协议回归测试 |
 
 ## 行为要点
@@ -88,9 +90,12 @@ Rust 与 Go 两个联邦实现可以互相加入联邦；v1（共享 token）和
 - **加入**：玩家 JOIN alias → 本服向 peer 发 `FED_JOIN` → peer 按普通玩家流程
   `INCOMING/ATTACH/SPLICED` → 本服给玩家发自己的 `SPLICED`，随后双向 splice。
 - **UDP**：两段 pair，前缀 `MHGR + pair + secret` 在每一跳改写。直连 peer 且双方游戏都开
-  Direct 时支持跨服打洞（双方服务器需互相 `-federate`）；打洞失败或传递链路仍走中继。
+  Direct 时支持跨服打洞（路径上的服务器需互相 `-federate`），直连和传递链路都有效；
+  打洞失败时自动回退中继。
 - **传递**：`-federation-transitive N` 开启后，列表带 depth/path，加入带逐跳递减预算；
-  中间服务器按 origin 找下一跳。只应对可信 peer 开启。
+  中间服务器按 origin 找下一跳。传递链路也支持端到端 UDP 打洞。只应对可信 peer 开启。
+- **成员发现**：每 30 秒向 peer 要一份成员列表；`-federation-auto` 时自动加入介绍来的服务器，
+  只需手工配置一个种子。
 - **好友**：每对服务器保持一条认证的双向 presence 流；本地与远端记录按相同的
   “互为好友才显示在线 / 单向列出是请求 / 对方删除则移除”规则合并。扩展流可逐跳转发。
 - **候选**：LAN 发现只进入管理页候选表，Approved 后才写入 allow + peer 并持久化。

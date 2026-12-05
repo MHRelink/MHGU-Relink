@@ -67,6 +67,8 @@ Common flags (all are optional; see `-h` for the full list):
 | `-federation-state FILE` | storage for admin-approved peers |
 | `-discover lan` | LAN candidate sniffing (never auto-joins) |
 | `-federation-transitive N` | advertise hubs up to N extra hops away |
+| `-federation-auto[=false]` | federate with peers introduced by configured peers (default off) |
+| `-federation-auto-max N` | most peers `-federation-auto` may add (default 64) |
 | `-federation-presence=false` | stop syncing friends' online state with peers |
 | `-web-dir DIR` | serve a custom admin UI directory |
 
@@ -80,8 +82,8 @@ from it.
 cargo test --release
 ```
 
-48 tests cover the wire protocol (interop), v4 room codes, relay, the federation handshake and federated
-direct UDP; they only use loopback sockets.
+49 tests cover the wire protocol (interop), v4 room codes, relay, the federation handshake, federated
+direct UDP (including a two-hop chain) and automatic peer discovery; they only use loopback sockets.
 
 ## Notes
 
