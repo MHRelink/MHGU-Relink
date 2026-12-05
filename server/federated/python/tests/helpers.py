@@ -1,14 +1,16 @@
 import asyncio
+import socket
 import struct
 
 from mhgu_hub import protocol as P
-from mhgu_hub.config import Config
+from mhgu_hub.config import Config, Peer
 from mhgu_hub.server import Server
 
 
 def make_config(edit=None) -> Config:
     cfg = Config()
     cfg.addr = "127.0.0.1:0"
+    cfg.control_addr = "127.0.0.1:0"
     cfg.web = ""
     cfg.identity_file = ""
     cfg.federation_state = ""
@@ -22,6 +24,20 @@ def make_config(edit=None) -> Config:
 async def start(edit=None) -> Server:
     server = await Server(make_config(edit)).start()
     return server
+
+
+def control_of(server) -> str:
+    return f"{server.control_host}:{server.control_port}"
+
+
+def peer_to(server, name="", key=None, control=True) -> Peer:
+    """A federation peer pointing at a running test server."""
+    return Peer(
+        f"{server.addr[0]}:{server.addr[1]}",
+        name=name or server.identity.id,
+        key=key or server.identity.id,
+        control=control_of(server) if control else "",
+    )
 
 
 def header(link_proto=4, room=0) -> bytes:
@@ -114,3 +130,70 @@ async def join_through(player_server, host_server, host_conn, alias, room=0, cod
     peer_pair, host_secret = struct.unpack("<IQ", hp[:12])
     local_pair, local_secret = struct.unpack("<IQ", pp[:12])
     return player, attach, (peer_pair, host_secret), (local_pair, local_secret)
+
+
+async def udp_roundtrip(server_a, server_b, player_pair, host_pair):
+    """Relayed UDP through both hubs."""
+    loop = asyncio.get_running_loop()
+    pu = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    hu = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    pu.bind(("127.0.0.1", 0))
+    hu.bind(("127.0.0.1", 0))
+    pu.setblocking(False)
+    hu.setblocking(False)
+    try:
+        prefix = lambda pair, secret: P.UDP_MAGIC + P.u32(pair) + P.u64(secret)
+        hu.sendto(prefix(*host_pair), ("127.0.0.1", server_b.addr[1]))
+        pu.sendto(prefix(*player_pair), ("127.0.0.1", server_a.addr[1]))
+        await asyncio.sleep(0.1)
+        pu.sendto(prefix(*player_pair) + b"up", ("127.0.0.1", server_a.addr[1]))
+        data, _ = await asyncio.wait_for(loop.sock_recvfrom(hu, 64), 3)
+        assert data == b"up", data
+        hu.sendto(prefix(*host_pair) + b"down", ("127.0.0.1", server_b.addr[1]))
+        data, _ = await asyncio.wait_for(loop.sock_recvfrom(pu, 64), 3)
+        assert data == b"down", data
+    finally:
+        pu.close()
+        hu.close()
+
+
+async def _punch_answers(loop, sock):
+    while True:
+        data, _ = await asyncio.wait_for(loop.sock_recvfrom(sock, 64), 3)
+        if len(data) == P.UDP_QUERY_SIZE and data[:4] == P.PEER_ANSWER:
+            return (
+                struct.unpack("<I", data[4:8])[0],
+                struct.unpack("<Q", data[8:16])[0],
+                (socket.inet_ntoa(data[16:20]), struct.unpack(">H", data[20:22])[0]),
+                struct.unpack("<Q", data[24:32])[0],
+            )
+
+
+async def direct_roundtrip(server_a, server_b, player_pair, host_pair):
+    """Direct UDP hole punching between two games with the shared dkey."""
+    loop = asyncio.get_running_loop()
+    pu = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    hu = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    pu.bind(("127.0.0.1", 0))
+    hu.bind(("127.0.0.1", 0))
+    pu.setblocking(False)
+    hu.setblocking(False)
+    try:
+        prefix = lambda pair, secret: P.UDP_MAGIC + P.u32(pair) + P.u64(secret)
+        query = lambda pair, secret: prefix(pair, secret) + P.PEER_QUERY + b"\0" * 12
+        pu.sendto(query(*player_pair), ("127.0.0.1", server_a.addr[1]))
+        hu.sendto(query(*host_pair), ("127.0.0.1", server_b.addr[1]))
+        pa = await _punch_answers(loop, pu)
+        ha = await _punch_answers(loop, hu)
+        assert pa[0] == player_pair[0] and pa[1] == player_pair[1]
+        assert ha[0] == host_pair[0] and ha[1] == host_pair[1]
+        assert pa[3] and pa[3] == ha[3]
+        pu.sendto(prefix(player_pair[0], pa[3]) + b"direct up", pa[2])
+        data, _ = await asyncio.wait_for(loop.sock_recvfrom(hu, 64), 3)
+        assert data[P.UDP_HEADER :] == b"direct up", data
+        hu.sendto(prefix(host_pair[0], ha[3]) + b"direct down", ha[2])
+        data, _ = await asyncio.wait_for(loop.sock_recvfrom(pu, 64), 3)
+        assert data[P.UDP_HEADER :] == b"direct down", data
+    finally:
+        pu.close()
+        hu.close()

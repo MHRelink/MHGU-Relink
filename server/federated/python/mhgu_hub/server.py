@@ -15,6 +15,7 @@ from . import protocol as P
 from .config import Config, Settings
 from .identity import Identity
 from .federation import Federation
+from .tls import ControlTLS
 
 log = logging.getLogger("mhgu_hub")
 
@@ -160,6 +161,10 @@ class Server:
         if cfg.web and not cfg.web_token:
             cfg.web_token = os.urandom(12).hex()
         self.tcp_server = None
+        self.control_server = None
+        self.control_port = 0
+        self.control_host = ""
+        self.tls = ControlTLS(self.identity)
         self.udp_transport = None
         self.conns = 0
         self.hubs: dict[int, Hub] = {}
@@ -194,6 +199,15 @@ class Server:
         await loop.create_datagram_endpoint(
             lambda: UDPProtocol(self), local_addr=(host or "0.0.0.0", self.port)
         )
+        if self.cfg.control_addr:
+            control_host, control_port = split_addr(self.cfg.control_addr)
+            self.control_server = await asyncio.start_server(
+                self.handle_control, control_host or "0.0.0.0", control_port,
+                ssl=self.tls.server_context(), ssl_handshake_timeout=self.cfg.handshake,
+                reuse_address=True,
+            )
+            actual = self.control_server.sockets[0].getsockname()
+            self.control_host, self.control_port = actual[0], actual[1]
         self.tasks.append(asyncio.create_task(self.janitor()))
         if self.cfg.web:
             from .web import serve_web
@@ -211,9 +225,15 @@ class Server:
     def addr(self) -> tuple[str, int]:
         return self.tcp_server.sockets[0].getsockname()[:2]
 
+    @property
+    def control_addr(self) -> tuple[str, int]:
+        return (self.control_host, self.control_port)
+
     async def close(self):
         if self.tcp_server:
             self.tcp_server.close()
+        if self.control_server:
+            self.control_server.close()
         if self.udp_transport:
             self.udp_transport.close()
         for task in self.tasks + self.fed._presence_tasks:
@@ -227,6 +247,12 @@ class Server:
                 await asyncio.wait_for(self.tcp_server.wait_closed(), 2)
             except asyncio.TimeoutError:
                 pass
+        if self.control_server:
+            try:
+                await asyncio.wait_for(self.control_server.wait_closed(), 2)
+            except asyncio.TimeoutError:
+                pass
+        self.tls.close()
 
     # ---- logging and limits ---------------------------------------------
 
@@ -287,7 +313,7 @@ class Server:
                 return
             if typ in (P.T_FED_HELLO, P.T_FED_HELLO2):
                 conn.owned = False
-                await self.fed.serve_peer(conn, typ, payload)
+                await self.fed.serve_peer(conn, typ, payload, tls=False)
                 return
             try:
                 header = P.parse_header(payload)
@@ -358,6 +384,35 @@ class Server:
             pass
         except Exception:
             log.exception("connection error from %s", ip)
+        finally:
+            if conn.owned:
+                await conn.close()
+            self.release(ip)
+
+    async def handle_control(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter):
+        """TLS control plane: only MHGF v3 frames, never game traffic."""
+        peer = writer.get_extra_info("peername")
+        ip = peer[0] if peer else "?"
+        if not self.admit(ip):
+            writer.close()
+            return
+        conn = ClientConn(reader, writer, ip)
+        try:
+            try:
+                typ, payload = await asyncio.wait_for(
+                    P.read_frame(reader, P.FED_MAX_FRAME), self.cfg.handshake
+                )
+            except (asyncio.TimeoutError, asyncio.IncompleteReadError, ConnectionError, ValueError):
+                return
+            if typ != P.T_FED_HELLO3 or P.hello_version(payload) != P.FED_VERSION3:
+                await P.send_error(writer, P.ERR_VERSION)
+                return
+            conn.owned = False
+            await self.fed.serve_peer(conn, typ, payload, tls=True)
+        except (ConnectionError, asyncio.IncompleteReadError, OSError):
+            pass
+        except Exception:
+            log.exception("control connection error from %s", ip)
         finally:
             if conn.owned:
                 await conn.close()

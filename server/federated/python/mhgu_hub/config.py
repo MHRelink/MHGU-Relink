@@ -12,6 +12,7 @@ class Peer:
     token: str = ""
     name: str = ""
     key: str = ""
+    control: str = ""
 
 
 @dataclass
@@ -66,6 +67,8 @@ class Config:
     key: str = ""
 
     federate: list[Peer] = field(default_factory=list)
+    control_addr: str = ":39514"
+    federation_min_version: int = 3
     federation_token: str = ""
     federation_name: str = ""
     identity_file: str = "mhgu-hub.identity"
@@ -97,10 +100,10 @@ def parse_pool(value: str) -> tuple[int, int]:
 
 
 def parse_federate(value: str) -> Peer:
-    parts = value.split(",", 2)
+    parts = value.split(",", 3)
     addr = parts[0].strip()
     if not addr:
-        raise ValueError("-federate needs addr[,token_or_id[,name]]")
+        raise ValueError("-federate needs addr[,id_or_token[,name[,control_endpoint]]]")
     peer = Peer(addr=addr)
     if len(parts) > 1:
         second = parts[1].strip()
@@ -110,6 +113,8 @@ def parse_federate(value: str) -> Peer:
             peer.token = second
     if len(parts) > 2:
         peer.name = parts[2].strip()
+    if len(parts) > 3:
+        peer.control = parts[3].strip()
     if not peer.name:
         peer.name = addr
     return peer

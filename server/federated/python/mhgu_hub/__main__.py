@@ -17,6 +17,10 @@ def _bool(value: str) -> bool:
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="python -m mhgu_hub", description="MHGU hub server with MHGF federation")
     p.add_argument("-addr", default=":39510", help="address and port for TCP and UDP (default :39510)")
+    p.add_argument("-control-addr", default=":39514",
+                   help="MHGF v3 TLS control plane address (empty: v3 off, v2 only)")
+    p.add_argument("-federation-min-version", type=int, default=3,
+                   help="oldest MHGF version accepted: 3 (default) or 2 to allow v2 peers")
     for name, attr, typ in (
         ("-max-conns", "max_conns", int),
         ("-max-conns-per-ip", "max_conns_per_ip", int),
@@ -46,7 +50,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("-federation-state", default="mhgu-hub.federation",
                    help="admin-approved peers (empty: not persisted)")
     p.add_argument("-advertise", default="", help="address published in /.well-known/mhgu-federation")
-    p.add_argument("-federation-token", default="", help="accept v1 federation with this shared token")
+    p.add_argument("-federation-token", default="", help="deprecated: MHGF v1 is refused")
     p.add_argument("-federation-name", default="", help="our name in peers' logs")
     p.add_argument("-federation-allow", action="append", default=[], help="identity accepted, or *")
     p.add_argument("-federate", action="append", default=[], help="ADDR[,TOKEN_OR_ID[,NAME]] (repeatable)")
@@ -62,14 +66,16 @@ def build_parser() -> argparse.ArgumentParser:
 
 def config_from_args(args) -> Config:
     cfg = Config()
-    for attr in ("addr", "max_conns", "max_conns_per_ip", "max_hubs", "max_hubs_per_ip", "list_max",
-                 "list_search_max", "bandwidth", "max_presence", "presence_ttl", "min_proto", "max_proto",
-                 "separate_phones", "verbose", "web", "web_token", "web_dir", "key", "identity_file",
-                 "federation_state", "advertise", "federation_token", "federation_name", "discover_lan",
-                 "federation_presence", "federation_auto", "federation_auto_max"):
+    for attr in ("addr", "control_addr", "federation_min_version", "max_conns", "max_conns_per_ip", "max_hubs",
+                 "max_hubs_per_ip", "list_max", "list_search_max", "bandwidth", "max_presence", "presence_ttl",
+                 "min_proto", "max_proto", "separate_phones", "verbose", "web", "web_token", "web_dir", "key",
+                 "identity_file", "federation_state", "advertise", "federation_token", "federation_name",
+                 "discover_lan", "federation_presence", "federation_auto", "federation_auto_max"):
         if hasattr(args, attr):
             setattr(cfg, attr, getattr(args, attr))
     cfg.identity_file = args.identity
+    if cfg.federation_min_version not in (2, 3):
+        raise SystemExit("-federation-min-version must be 2 or 3")
     cfg.separate_phones = _bool(args.separate_phones)
     cfg.federation_presence = _bool(args.federation_presence)
     cfg.link_pool_low, cfg.link_pool_high = parse_pool(args.link_pool)
@@ -106,6 +112,15 @@ async def run(cfg: Config):
     print(f"mhgu-hub: link protocols that play together: {cfg.settings().pool_text()}")
     print(f"mhgu-hub: federation identity {server.identity.id}"
           + (" (ephemeral: -identity FILE to keep it)" if not cfg.identity_file else ""))
+    if server.control_port:
+        print(f"mhgu-hub: MHGF v3 TLS control plane on {server.control_host}:{server.control_port}"
+              f" (min version {cfg.federation_min_version})")
+    else:
+        print("mhgu-hub: MHGF v3 control plane off (empty -control-addr); only v2 peers can connect")
+    if cfg.federation_min_version <= 2:
+        print("mhgu-hub: federation v2 fallback enabled (degraded links are marked in /api/hubs)")
+    else:
+        print("mhgu-hub: accepting MHGF v3 only; v1 and v2 peers are refused")
     if cfg.federation_allow:
         print("mhgu-hub: accepting federated identities: " + ", ".join(cfg.federation_allow))
     if cfg.federation_state:
@@ -122,8 +137,8 @@ async def run(cfg: Config):
     if cfg.federation_auto:
         print(f"mhgu-hub: automatic federation on: peers introduced by peers up to {cfg.federation_auto_max} server(s)")
     if cfg.federate:
-        print(f"mhgu-hub: federating with {len(cfg.federate)} server(s); incoming federation "
-              + ("on" if cfg.federation_token else "off (no -federation-token)"))
+        print(f"mhgu-hub: federating with {len(cfg.federate)} server(s); v3 control over TLS, "
+              "JOIN over the plaintext game port")
 
     stop = asyncio.Event()
     loop = asyncio.get_running_loop()

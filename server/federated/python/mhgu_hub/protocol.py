@@ -82,13 +82,19 @@ PHONE_KEY = "public-phone"
 FED_MAGIC = b"MHGF"
 FED_VERSION = 1
 FED_VERSION2 = 2
+FED_VERSION3 = 3
 FED_NONCE = 16
 FED_MAC = 32
 FED_MAX_FRAME = 1 << 20
 FED_HUBS_MAX = 64
 FED_AUTH_SALT = b"MHGU federation auth v1"
 FED_AUTH2_SALT = b"MHGU federation auth v2"
+FED_AUTH3_SALT = b"MHGU federation auth v3"
+FED_HUB_AD_SALT = b"MHGU federation hub ad v3"
+FED_PEER_AD_SALT = b"MHGU federation peer ad v3"
+FED_AD_WINDOW = 300
 FED_ID_PREFIX = "ed25519:"
+CONTROL_PORT = 39514
 
 T_FED_HELLO = 32
 T_FED_CHALLENGE = 33
@@ -109,6 +115,14 @@ T_FED_JOIN_EXT = 47
 T_FED_FIND_EXT = 48
 T_FED_PRESENCE_EXT = 49
 T_FED_PRESENCE_UPDATE_EXT = 50
+# v3 reuses the v1/v2 hello frame numbers; the u16 inside the payload picks the version.
+T_FED_HELLO3 = 32
+T_FED_CHALLENGE3 = 33
+T_FED_AUTH3 = 34
+T_FED_HUBS3 = 60
+T_FED_HUBS_EXT3 = 61
+T_FED_PEERS3 = 62
+T_FED_PEERS3_SIG = 63
 
 
 def frame(typ: int, *payloads: bytes) -> bytes:
@@ -247,6 +261,7 @@ class RawHub:
     info: bytes
     origin: str = ""
     hops: int = 0
+    ad: object | None = None  # ads.HubAd for v3, None for unsigned v2 listings
 
 
 def encode_hubs(hubs: list[RawHub]) -> bytes:
@@ -294,6 +309,30 @@ def encode_hubs_ext(hubs: list[RawHub]) -> bytes:
         out += h.code[:CODE_LEN].ljust(CODE_LEN, b"\0")
         out += h.info[:NETINFO_SIZE].ljust(NETINFO_SIZE, b"\0")
     return bytes(out)
+
+
+def hello_version(payload: bytes) -> int:
+    """The MHGF version inside a HELLO payload, or 0 when it is not one."""
+    if len(payload) < 6 or payload[:4] != FED_MAGIC:
+        return 0
+    return struct.unpack("<H", payload[4:6])[0]
+
+
+def parse_hello_strings(payload: bytes, at: int) -> tuple[str, str]:
+    """Optional length-prefixed endpoint, control_endpoint pair after the nonce."""
+    out = []
+    for _ in range(2):
+        if at >= len(payload):
+            out.append("")
+            continue
+        length = payload[at]
+        at += 1
+        if at + length > len(payload):
+            out.append("")
+            continue
+        out.append(payload[at : at + length].decode("utf-8", "replace"))
+        at += length
+    return out[0], out[1]
 
 
 def parse_hubs_ext(payload: bytes) -> list[RawHub]:

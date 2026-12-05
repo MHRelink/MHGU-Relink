@@ -146,6 +146,7 @@ def api(server) -> str:
         "conns": server.conns,
         "players": players,
         "hubs": hubs,
+        "federation": server.fed.federation_views(),
         "peers": server.fed.peer_views(),
         "candidates": server.fed.candidate_views(),
         "federated_joins": server.fed.joins,
@@ -161,14 +162,26 @@ def admin(server) -> str:
         "<!doctype html><meta charset=utf-8><title>mhgu-hub admin</title><h1>mhgu-hub</h1>",
         f"<p>identity <code>{esc(server.identity.id)}</code></p>",
         "<h2>Federation peers</h2><table border=1 cellpadding=4><tr>"
-        "<th>name</th><th>address</th><th>online</th><th>rtt</th><th>hubs</th><th>error</th></tr>",
+        "<th>name</th><th>address</th><th>control</th><th>version</th><th>online</th>"
+        "<th>rtt</th><th>hubs</th><th>error</th></tr>",
     ]
     for peer in server.fed.peer_views():
+        version = f"v{peer['version']}" if peer["version"] else "-"
+        if peer["degraded"]:
+            version += " degraded"
         out.append(
-            f"<tr><td>{esc(peer['name'])}</td><td>{esc(peer['addr'])}</td><td>{peer['online']}</td>"
+            f"<tr><td>{esc(peer['name'])}</td><td>{esc(peer['addr'])}</td>"
+            f"<td>{esc(peer.get('control') or '')}</td><td>{esc(version)}</td><td>{peer['online']}</td>"
             f"<td>{peer['rtt_ms']} ms</td><td>{peer['hubs']}</td><td>{esc(peer['error'] or '')}</td></tr>"
         )
-    out.append("</table><h2>Discovered peers (LAN)</h2><table border=1 cellpadding=4><tr>"
+    out.append("</table><p>")
+    fed = server.fed.federation_views()
+    out.append(
+        f"MHGF version <code>v{fed['min_version']}</code>, "
+        f"TLS control <code>{esc(fed['control_endpoint'] or 'off')}</code>, "
+        f"signed origins <code>{fed['introduced']}</code></p>"
+    )
+    out.append("<h2>Discovered peers (LAN / PEERS3)</h2><table border=1 cellpadding=4><tr>"
                "<th>id</th><th>name</th><th>address</th><th>age</th><th>approved</th><th></th></tr>")
     token = esc(server.cfg.web_token)
     for cand in server.fed.candidate_views():

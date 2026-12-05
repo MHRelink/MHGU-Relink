@@ -1,5 +1,5 @@
 #!/bin/sh
-# Start two federated Python hub servers on this machine and wait for Ctrl-C.
+# Start two federated v3 Python hub servers on this machine and wait for Ctrl-C.
 set -eu
 here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 root=$(CDPATH= cd -- "$here/../.." && pwd)
@@ -15,20 +15,21 @@ cleanup() {
 trap cleanup INT TERM EXIT
 
 cd "$root"
-python3 -m mhgu_hub -addr 127.0.0.1:39510 -web 127.0.0.1:39511 \
+# Demo only: '*' accepts any valid identity. In production list the peer ids.
+python3 -m mhgu_hub -addr 127.0.0.1:39510 -control-addr 127.0.0.1:39514 -web 127.0.0.1:39511 \
   -identity "$work/a.identity" -federation-state "$work/a.federation" \
-  -federation-token demo-token -federation-name A \
-  -federate '127.0.0.1:39520,demo-token,B' &
+  -federation-name A -federation-allow '*' \
+  -federate '127.0.0.1:39520,,B,127.0.0.1:39524' &
 pids="$!"
 sleep 0.5
-python3 -m mhgu_hub -addr 127.0.0.1:39520 -web 127.0.0.1:39521 \
+python3 -m mhgu_hub -addr 127.0.0.1:39520 -control-addr 127.0.0.1:39524 -web 127.0.0.1:39521 \
   -identity "$work/b.identity" -federation-state "$work/b.federation" \
-  -federation-token demo-token -federation-name B \
-  -federate '127.0.0.1:39510,demo-token,A' &
+  -federation-name B -federation-allow '*' \
+  -federate '127.0.0.1:39510,,A,127.0.0.1:39514' &
 pids="$pids $!"
 
 echo
-echo "A: game 127.0.0.1:39510  web http://127.0.0.1:39511"
-echo "B: game 127.0.0.1:39520  web http://127.0.0.1:39521"
+echo "A: game 127.0.0.1:39510  control 127.0.0.1:39514  web http://127.0.0.1:39511"
+echo "B: game 127.0.0.1:39520  control 127.0.0.1:39524  web http://127.0.0.1:39521"
 echo "Ctrl-C stops both."
 wait
