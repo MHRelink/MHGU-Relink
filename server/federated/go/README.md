@@ -1,13 +1,15 @@
 # MHGU hub server（Go + 联邦）
 
 本目录是原版 Go 大厅服务器 `server/original/` 的联邦版本：保留原版的客户端协议、中继、会话代码、
-好友列表和热更新设置，并加入 **MHGF v2** 联邦能力。玩家仍然只连接自己的服务器；列表里会出现
-对端服务器的 hub，选中后由本服代理加入，TCP 与 UDP 都经两段中继桥接。
+好友列表和热更新设置，并加入 **MHGF v3** 联邦能力（控制面 TLS 1.3、origin 签名广告、
+PEERS3 自动组网）。玩家仍然只连接自己的服务器；列表里会出现对端服务器的 hub，选中后由
+本服代理加入，TCP 与 UDP 都经两段中继桥接。v2 仍可在 `-federation-min-version 2` 下使用，v1 已删除。
 
 - 原版参考实现：`../../original/`（不含联邦，保持不动）
 - Rust 联邦实现：`../rust/`（同一套 MHGF 线格式）
 - Python 联邦实现：`../python/`（同一套 MHGF 线格式）
-- **协议规范**：[`../docs/FEDERATION.md`](../../../docs/FEDERATION.md)
+- **v3 协议规范**：[`docs/FEDERATION-V3.md`](../../../docs/FEDERATION-V3.md)
+- **v2 线格式（兼容）**：[`docs/FEDERATION.md`](../../../docs/FEDERATION.md)
 - 可运行示例：[`examples/`](examples/)
 
 ## 构建与测试
@@ -17,10 +19,10 @@
 ```sh
 cd server/federated/go
 go build -o mhgu-hub-go .
-go test ./...
+go test -race ./...
 ```
 
-Rust 与 Go 两个联邦实现可以互相加入联邦；v1（共享 token）和 v2（Ed25519）都支持。
+控制面默认在 `:39514` 上用 TLS 1.3；游戏端口保持明文并接受 HELLO3 的 JOIN/ATTACH。
 
 ## 运行
 
@@ -28,22 +30,27 @@ Rust 与 Go 两个联邦实现可以互相加入联邦；v1（共享 token）和
 # 基础大厅（不启用任何联邦）
 ./mhgu-hub-go -addr :39510
 
-# v1：A、B 两端共享一个 token
-./mhgu-hub-go -addr :39510 -web :39511 \
-  -identity mhgu-hub.identity -federation-token secret \
-  -federate 'hub-b.example:39510,secret,B'
-
-# v2：Ed25519 身份；B 必须在 -federation-allow 中列出 A
-./mhgu-hub-go -addr :39510 -web :39511 \
+# v3（默认）：B 允许 A 的 Ed25519 身份；控制面 :39514 需放行防火墙
+./mhgu-hub-go -addr :39510 -web :39511 -control-addr :39514 \
   -identity mhgu-hub.identity \
   -federation-allow 'ed25519:ABCDEFGH12345678' \
-  -advertise hub-a.example:39510
+  -advertise hub-a.example:39510 \
+  -federate 'hub-b.example:39510,ed25519:ABCDEFGH12345678,B'
+
+# 混合升级期：也接受 v2 对端（降级为明文，管理页标 degraded）
+./mhgu-hub-go -addr :39510 -control-addr :39514 -federation-min-version 2 \
+  -identity mhgu-hub.identity -federation-allow 'ed25519:ABCDEFGH12345678'
+
+# 只跑 v2（关闭 v3 控制面）
+./mhgu-hub-go -addr :39510 -control-addr '' -federation-min-version 2 \
+  -identity mhgu-hub.identity -federation-allow 'ed25519:ABCDEFGH12345678' 
 ```
 
 首次启动会在 `-identity`（默认 `mhgu-hub.identity`）生成 32 字节种子；启动日志会打印
 `ed25519:` 身份。**备份并保密身份文件**，服务器 id 由它派生。
 
-联邦是双向的：A 要配置 B，B 也要把 A 的 id 加入 `-federation-allow`（或两端用同一个 v1 token）。
+联邦是双向的：A 要配置 B，B 也要把 A 的 id 加入 `-federation-allow`（或 `*`）。
+`-federation-auto` + `PEERS3` 可让成员自动组成网状联邦。
 
 ### 常用参数
 
@@ -53,10 +60,11 @@ Rust 与 Go 两个联邦实现可以互相加入联邦；v1（共享 token）和
 | `-web` | `:39511` | Web/well-known 端口（空：关闭） |
 | `-web-token` | 随机 | `/admin` 所需 token，启动日志会打印 |
 | `-identity` | `mhgu-hub.identity` | Ed25519 seed 文件（空：临时身份） |
-| `-advertise` | `-addr` | 写进 well-known 的对外地址 |
-| `-federate` | 无 | `ADDR[,TOKEN_OR_ID[,NAME]]`，可重复；`http://` 开头时抓 well-known |
+| `-control-addr` | `:39514` | TLS 1.3 控制端口（空：v3 关闭，只跑 v2） |
+| `-federation-min-version` | `3` | `3` = 只接受 v3；`2` = 也接受 v2（降级明文） |
+| `-advertise` | `-addr` | 写进 well-known 的对外地址；控制地址按同主机 + 控制端口推导 |
+| `-federate` | 无 | `ADDR[,ed25519:ID[,NAME[,CONTROL]]]`，可重复；`http://` 开头时抓 well-known |
 | `-federation-allow` | 无 | 接受的 `ed25519:` 身份，可重复；`*` = 任意有效身份 |
-| `-federation-token` | 空 | v1 共享 token（空：拒绝 v1 入站） |
 | `-federation-name` | 空 | 对端日志/管理页显示的名字 |
 | `-federation-state` | `mhgu-hub.federation` | 管理页批准结果（空：不持久化） |
 | `-federation-presence` | `true` | 与 peer 同步好友在线状态 |
@@ -76,11 +84,12 @@ Rust 与 Go 两个联邦实现可以互相加入联邦；v1（共享 token）和
 | 文件 | 内容 |
 |---|---|
 | `server.go` | 客户端协议、LIST/HOST/JOIN/ATTACH、TCP splice、UDP 中继、PRESENCE（继承原版并扩展） |
-| `federation.go` | MHGF v1/v2 握手、peer 列表、远程 alias、传递广告、代理加入、UDP bridge、presence 流、发现 |
+| `federation.go` | MHGF v2/v3 握手、peer 列表、远程 alias、传递广告、代理加入、UDP bridge、presence 流、发现 |
+| `federation_v3.go` | TLS 1.3 控制面、HELLO3、签名 HubAd/PeerAd、PEERS3、版本协商 |
 | `identity.go` | Ed25519 身份、`ed25519:` 指纹、十六进制工具 |
 | `web.go` | `.well-known/mhgu-federation`、`/api/hubs`、最小管理页 |
 | `main.go` | 参数、设置文件、启动 |
-| `federation_test.go` | 两服/三服联邦、v1/v2、TCP+UDP、跨服直连（含传递）、自动网格、presence 测试 |
+| `federation_test.go` | v3 TLS 控制 LIST、签名广告篡改、v3/v2 握手、LIST/JOIN/FIND、TCP+UDP、直连（含传递）、PEERS3 自动网格、presence |
 | `server_test.go`, `server_v4_test.go` | 原版客户端协议回归测试 |
 
 ## 行为要点
@@ -102,15 +111,16 @@ Rust 与 Go 两个联邦实现可以互相加入联邦；v1（共享 token）和
 
 ## 安全
 
-- 认证不加密。公网部署请使用 WireGuard/VPN 或 TLS 终止代理；well-known 抓取只支持 `http://`。
-- v2 默认封闭；不要把 `-federation-allow '*'` 用在公网。
-- 传递广告没有 origin 签名，中间服务器能看到 hub 元数据与会话代码；`N` 建议保持 1–2。
+- 控制面（列表、好友、打洞协商、PEERS3）走 TLS 1.3；**游戏链路不加密**，公网仍建议 WireGuard。
+- TLS 是自签证书、不做 PKI：身份由 HELLO3 的 Ed25519 签名证明，客户端不校验证书链。
+- v3 广告由 origin 逐条签名，中间服务器只能改 `hops`；`issued_at` ±5 分钟限制重放。
+- 默认封闭；不要把 `-federation-allow '*'` 用在公网。v1 已删除。
 - 只把 `-identity` 和 `-federation-state` 当作需要备份的联邦状态。
 
 ## 示例
 
-- [`examples/peer-probe`](examples/peer-probe)：独立 Go 小程序，演示 well-known、v1/v2 握手、
-  LIST 和 FIND，可直接用来验证第三方实现。
+- [`examples/peer-probe`](examples/peer-probe)：独立 Go 小程序，演示 well-known 与 v2 握手、
+  LIST 和 FIND（v3/TLS 控制探测还未加入），可直接用来验证第三方实现。
 - [`examples/two-hubs`](examples/two-hubs)：本机启动两个联邦服务器的脚本与说明。
 
 协议细节（逐字段线格式、transcript、错误码、presence 记录、传递规则）见
