@@ -585,11 +585,16 @@ cargo build --release
   -federate 'hub-b.example:39510,ed25519:ABCDEFGH12345678,B'
 ```
 
-探针：
+探针（从 `server/federated/go/` 运行）：
 
 ```sh
 go run ./examples/peer-probe -peer http://hub-b.example:39511 -list
+# 已从可信渠道获得服务端 ID 时，也可直接访问 TLS 控制端口：
+go run ./examples/peer-probe -peer hub-b.example:39514 -peer-id 'ed25519:<ID>' -code ABCD-EFGH
 ```
+
+将 `ed25519:<ID>` 换成实际服务端 ID。使用 well-known 时也可提供 `-peer-id` 核对发现结果。
+探针每次生成临时身份，适合本地测试环境；不要为了运行探针而放宽公网服务器的白名单。
 
 ## 14. 实现对照
 
