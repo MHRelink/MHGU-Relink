@@ -119,8 +119,8 @@ go test -race ./...
 
 ## 示例
 
-- [`examples/peer-probe`](examples/peer-probe)：独立 Go 小程序，演示 well-known、v3/TLS 控制连接及
-  LIST / FIND，并验证返回的源站签名；可直接用来验证第三方实现。
+- [`examples/peer-probe`](examples/peer-probe)：独立 Go 小程序，演示 well-known 与 v2 握手、
+  LIST 和 FIND（v3/TLS 控制探测还未加入），可直接用来验证第三方实现。
 - [`examples/two-hubs`](examples/two-hubs)：本机启动两个联邦服务器的脚本与说明。
 
 协议细节（逐字段线格式、transcript、错误码、presence 记录、传递规则）见
