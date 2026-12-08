@@ -10,7 +10,8 @@
 // (player +0x2758 + 2n, maximum +0x275e + 2n); the control file's "art <n>" asks for Art n. MHGU_CJTRACE=1 logs every
 // update our hunter's action and motion speed (+0x50c) and the large monster's ("[cj]"). MHGU_MOTRACE=1 logs a large
 // monster's motion update (0x271a40: position before and after, root motion; the first motion layer's fields that
-// changed: +0x4fc its frame, +0x500 / +0x514 the frame before, +0x4f4 a blend-in's frames left) ("[mot]").
+// changed: +0x4fc its frame, +0x500 / +0x514 the frame before, +0x4f4 a blend-in's frames left) ("[mot]"), and every
+// motion set on it (0xb54640: layer, motion, flags, blend frames, start; the frame and length it replaced; lr) ("[setmo]").
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -256,9 +257,11 @@ static void frame(Cpu *c) {
             // (and our hunter's position, x z: for how an action aims at the hunter)
             uint32_t gc = LD32(0x1a8ca48u), sp = LD32(0x1a85b58u), slot = gc ? LD32(gc + 0x30) : 4;
             uint32_t pl = sp && slot < 4 ? LD32(sp + 0x1c + 4 * slot) : 0;
-            LOG("[em] %08x %.1f ms act %08x pos %.1f %.1f %.1f yaw %d spd %.3f step %.3f pl %.1f %.1f\n", en,
+            // (then the ground height under it, status +0x5b4; the action's sub-state +0x1a1; vertical speed +0x14)
+            LOG("[em] %08x %.1f ms act %08x pos %.1f %.1f %.1f yaw %d spd %.3f step %.3f pl %.1f %.1f gnd %.1f sub %u vy %.2f\n", en,
                 (double)(now - g_seen[s].start_ns) / 1e6, act, x, y, z, (int)(LD32(info + 0x54) & 0xffff), LDF(info + 0x398), step,
-                pl ? (double)LDF(pl + 0x40) : 0.0, pl ? (double)LDF(pl + 0x48) : 0.0);
+                pl ? (double)LDF(pl + 0x40) : 0.0, pl ? (double)LDF(pl + 0x48) : 0.0, (double)LDF(info + 0x5b4), LD8(info + 0x1a1),
+                (double)LDF(info + 0x14));
         }
     }
     if (__atomic_load_n(&g_sweep, __ATOMIC_ACQUIRE) && !g_req) {
@@ -364,6 +367,17 @@ static void motion(Cpu *c) {
         (double)LDF(en + 0x1c), (double)LDF(en + 0x50c), buf);
 }
 
+static void set_motion(Cpu *c) {
+    uint32_t en = c->r[0];
+    if (large(en)) {
+        uint32_t ly = en + c->r[1] * 0x140u;
+        LOG("[setmo] %llu act %08x layer %u motion %x flags %x blend %.2f start %.3f | frame %.3f len %.3f res %.3f lr %08x\n",
+            (unsigned long long)(plat_now_ns() / 100000ull), LD32(en + EN_ACTION), c->r[1], c->r[2], c->r[3], (double)c->v.f[0],
+            (double)c->v.f[1], (double)LDF(ly + 0x4fc), (double)LDF(ly + 0x504), (double)LDF(ly + 0x4c4), c->r[14]);
+    }
+    fnhook_call_original(c, 0xb54640u);
+}
+
 static void set_action(Cpu *c) {
     if (large(c->r[0]))
         LOG("[em] %08x set action %u:%u mode %u (was %08x) lr %08x\n", c->r[0], c->r[1] & 0xff, c->r[2] & 0xff, c->r[3],
@@ -382,6 +396,7 @@ void emtrace_init(void) {
     fnhook_set(FN_FRAME, hle_register("emtrace:frame", frame));
     fnhook_set(FN_SET_ACTION, hle_register("emtrace:set_action", set_action));
     if (getenv("MHGU_MOTRACE")) fnhook_set(0x271a40u, hle_register("emtrace:motion", motion));
+    if (getenv("MHGU_MOTRACE")) fnhook_set(0xb54640u, hle_register("emtrace:set_motion", set_motion));
     if (g_zako) fnhook_set(FN_HATE_RATE, hle_register("emtrace:hate_rate", hate_rate));
     LOG("[em] tracing large monster actions (level %d)\n", g_level);
 }

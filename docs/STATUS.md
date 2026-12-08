@@ -834,6 +834,33 @@ curve.py (height every 100 ms of the leap). Finding the code: the zako set lists
 area, species byte = ems number) gave 0x28 for Volcano / Volcanic Hollow only; interpwatch on status +0x44 with the
 class's vtable entries (0x1a15944) as the function list showed the writers.
 
+Plesioth at 30 against 60 fps (2026-12-05): its hop out of the water fixed; the rest small, not fixed. Reported: online,
+Plesioth "teleports" slightly more often than other monsters; players suspected a host at 60 fps and a client at 30 (the
+owner sends each new action with the monster's position; the others put it there). Sweep (rig scratchpad
+C:\MHGURecompile\scratch-ples: Hub quest 10656, MHGU_START_AREA=1, MHGU_EMACT_PLACE=700_0, every action forced with
+emsweep, 30 and 60 fps alternated back to back per action, 3 pairs each; one sweep at 30 then 60 then 90 misled: the
+water moves 6:4-6:7 pick a heading from the target, so compare only back to back): of 24 moving actions most paths match
+within 10-40 units. 6:14, the hop out of the water, peaked ~136 higher at 60 fps (~180 at 90); landing the same. It is
+launched from under the water (speed 144, gravity -6 a frame) and moved by 0x27d7c4, which ends in the ground lift
+0x2bf0f4 (below the ground: set there, returns 1; the hop's code at 0xf69f78 ignores that while it rises): the first
+move ends below the ground, so the arc starts from the ground one update into the hop, 2 frames at 30 fps (speed 132),
+1 at 60 (138). Fix (runtime/hle/emjump.c, hook on 0x2bf0f4 for that caller only): while less than 2 frames of the hop
+have gone by, a lift leaves the monster as far under the ground as the arc still rises by frame 2, so it is at the ground
+at frame 2 with speed 132, as at 30 fps. Peak 2164-2165 at 30, 60 and 90 fps (3 hops each; before 2251-2263 / 2366-2398
+/ 2445). MHGU_NO_EMJUMP=1: the original; MHGU_LOG_EMJUMP=1 logs the lifts. No other of the 131 calls of 0x27d7c4 /
+0x27d718 is followed by that "landed while rising" test. Not fixed, small: the lunges 7:34 / 7:36 ~70 units (5-7%)
+shorter at 60 fps, 6:0's leap ~100, 6:5 / 6:10 ~20-30. Traced (MHGU_MOTRACE=1, now with "[setmo]": every motion set on
+a large monster, 0xb54640: layer, motion, flags, blend, the frame it replaced; all through 0x73a38c): the motions
+themselves end the same (frame = length at both rates) and their root motion covers the same frames. The difference is
+when the monster's own code cuts a motion short: 7:34's wind-up (motion 4) was cut at frame 12.015 at 60 fps and 14.000
+at 30 (a check like frame > 12; 60 fps frames drift above whole numbers when a frame runs long, step 1.015 then, ~3.5%
+of updates here), so the lunge starts 2 frames sooner, and the old motion's last root delta, applied in the new motion's
+first update, is 1 frame of movement at 60 fps and 2 at 30. These checks are in each monster's action code, evaluated
+on the 2-frame grid at 30 fps and every frame at 60: up to a frame of movement apart per cut, in either direction, and
+they differ between two 30 fps players too when one has long frames. No single place to align them (the motion player's
+own end test, 0xb51f2c / 0xb51f68, isn't where they come from). Dead end: the wall push (0x2a74b8, sphere sweep
+0x249a84) behaves the same at both rates.
+
 Running with the Moofy (2026-11-22): fixed. Reported: in Bherna, carrying the Moofy and running (R held) is far too
 fast at 240 fps; walking with it is right. The carry run (action function 0x494200, motions 0xc91 / 0xc92) moves the
 hunter by the animation (cModel root motion, 0xb55aa0, step-based) and in its state 1, every update the stick is held,
@@ -890,6 +917,42 @@ shared 0x277114 (heading) and 0x2c2864 (root motion), both stepped; his own unsc
 0x107d9c8, 0x1079b00, 0x1079da8) are one-off offsets when a motion starts. Not covered: actions the sweep plays with
 the hunter straight ahead, so a bite that homes in on a hunter at its side was not seen turning; enraged vs calm
 variants were not told apart.
+Akantor's tail swipe (2026-12-07): fixed. Reported (issue #442): Akantor's "Attack ID 0700" tail swipe does a slow spin at
+high frame rates, normal at 30 fps. That ID is action 7:0 (7:36 is the same move). Quest 1017 (Akantor alone, Ingle Isle),
+emsweep 7 0 60 at 30 and 240 fps: everything matches except 7:0 / 7:36, 91 degrees turned at 30 fps and 730 at 240
+(no movement, 6.7 s). Writer (interpwatch on status +0x54): 0x103e0e8 in 0x103e054 (sub-state 1), every update
+`heading -= (int)(16384 / (motion length / 2))`, a quarter turn spread over the motion's 30 fps updates (length +0x504
+in 60 fps frames, via 0x2b09f0) with no frame step. Fix (emturn.c emturn_per_update, tools/gen.py PATCHES 0x103e0d0, its
+vdiv): the quotient times step / 2, the fraction carried. Checked: 91 / 91 / 92 degrees at 30 / 60 / 240 fps, both
+actions. Scan of main for the motion-length getters (0x2b09f0 / 0x2b09e4) followed by a vdiv and a heading store: the
+other hits (0x1181204, 0x1183e64) set the heading from the motion frame (absolute), not per update. Rig (scratchpad,
+C:\MHGURecompile\scratch-akan): run.sh <tag> 1017 <fps>, ana.py, scan.py.
+Seltas Queen hauled up by Seltas (2026-12-07): fixed. Reported (issue #442): when Seltas bails the Queen out of a pitfall
+trap and drops her on the hunter, at high frame rates the drop is skipped: she "teleports out of the air" and charges.
+Seltas Queen is em069 (species 0x45), Seltas em076 (0x4c); quest 628 (both, Primal Forest; area 2 has dry ground, area 1
+is all water where traps can't be set). The lift: while Seltas rides her, she starts 7:58 (Seltas 3:66), is put 500 x
+her size above where she stood, rises for 1.4 s, then 7:51 (mode 5, from Seltas): falls (vy -30, gravity -3) and lands
+at the ground (0x2bf178: the collision's ground under her, landed when at or below it). Natural chains also go through
+7:50 (Seltas 3:60 lifts her), the same fall. 7:58's sub-state 1 (0x1198be4) sets the velocity afresh each update to k x d
+(k from 0x2b0a24 on the motion, 1 here; d at status +0x20, y 5, which is also the acceleration) and moves with 0x27d718
+(pos += v t + a t^2 / 2, v += a t): with the velocity reset every update the a t^2 / 2 term doesn't add up the same at
+other steps, 5 + 2.5 t height a 60 fps frame: vy logged 15 at 30 fps and 6.25 at 240, she rose 338 a second against 600
+(gain over the lift 928 against 1225 at the same size), and the drop started ~450 lower: from a pit hardly out of it.
+Fix (runtime/hle/emjump.c lift_move, a hook on 0x27d718 for the caller 0x1198c44 only): the acceleration counts as a x
+2 / t in that move (term a t, v += 2a, as at 30 fps), then is put back. Checked (forced 7:58 once merged, liftx.sh):
+vy 15 at 30, 60 and 240 fps, height against time the same rise (~600 a second) at all three; the instant start offset is
+500 x the Queen's size (446 / 0.891, 455 / 0.909, 473 / 0.945, 463 / 0.927), so runs differ by the quest's size roll.
+30 fps unchanged (gain 1225 before and after at size 0.891). MHGU_NO_EMJUMP=1: the original. A natural pitfall
+bail-out was never seen in these runs (the trap only caught her unmerged, and Seltas didn't come; merged she wasn't
+caught), so the end-to-end case is untested; the 7:50 / 7:51 drop itself was already the same at 30 and 240 fps (vy and
+landing, also with MHGU_NO_EMJUMP / NO_ATKSTEP / NO_EMTURN). Beware the root arch at area 2's camp exit: a drop over it
+lands on its top (~1200, at either rate). Other calls of 0x27d718 with a velocity store in the 12 instructions before
+(scanmove.py, 42 sites, most one-off launches like Uroktor's) were not checked for this per-update reset. Debug: the
+[em] trace (MHGU_EMTRACE=2) now ends with the ground height (status +0x5b4), the sub-state (+0x1a1) and vy (+0x14).
+Rig (C:\MHGURecompile\scratch-akan): seltas.sh <tag> <fps> <area> (quest 628, 5 Pitfall Traps poked into pouch slot 0
+and selected: pouch *(*0x1a3a828) +0x1a + 4n item id u16, +0x1c count; Pitfall Trap is item 0x53, names in
+eng/table/itemData_eng.gmd at 25 + 2 x id), liftx.sh / dropx.sh (wait until Seltas rides her: whenmerged.sh, then
+emact), nat.py, pair.py (Seltas sweeps with MHGU_EMACT_SPECIES=4c), mergetrap.sh.
 
 Hellblade Glavenus' tail slam (2026-11-25): no frame-rate difference found. Reported (the Pierce reporter, recomp at 60
 fps, a GIF): in the black-tail state, the overhead tail slam (rears back, pivots ~90 degrees, tail down beside the
@@ -982,6 +1045,27 @@ REPS, F2 "60 120", KD = when the Art is asked for), cjtrig.py (per attempt: the 
 the monster's reaction and place), cjev.py, cjshape.py; debug aids MHGU_ART_FULL=1, control "art <n>", MHGU_CJTRACE=1,
 MHGU_MOTRACE=1 (emtrace.c, need MHGU_EMTRACE), MHGU_PLCOLL's hit lines now with the parts' damage (+0x488) and the
 hunter's motion frame.
+
+Spirit Reckoning's last slash (2026-12-06, runtime/hle/atkstep.c, report: "at 60 fps and above the final hit almost
+always misses when facing the monster, hits only with my back turned; at 30 fps it works"). Valor Long Sword in the
+Valor state (player +0x274a bit 0x40; the Valor gauge is player +0x2790, max 1000, 0x4a33a8 adds to it) with a full
+Spirit Gauge: R gives 0010:130, 023, 136, then 0010:117, two attacks: +0x38 00010029 (a vertical slash from behind to
+in front) and 00010046 (window 10: from in front up over the head to behind, ~55 units of tip a frame). Cause: the
+Critical Juncture start rule above, which delayed every hunter attack's first test. An attack's shapes are placed from
+the hunter's pose of the update before (the 30 fps game's at motion frame 50.0 equal the 240 fps game's at 48.28), and
+the 30 fps game counts a whole step in the update that makes the attack, with that pose unmoved; so the 30 fps game
+tested 00010046 over poses 84-92, the 240 fps game (with the start rule) over 86.5-94.5: the in-front part lost, more
+behind. Fix: an attack made while its motion is at most one update in (Critical Juncture's slash: motion frame 1.0 at
+60 fps, 0.5 at 120, 0.25 at 240, checked with plact 0010:061) keeps the start rule; one its motion makes along the way
+instead has (2 - step) x speed taken off its countdown when it starts (the delay first). 60 fps then tests 00010046
+over poses 84-92 with the tip within a few units of 30 fps', 240 fps over 84.75-92.75. Before 2026-11-28 high rates
+tested from the same start but ran ~2 frames further along at the end. Rig C:\MHGURecompile\scratch-spirit: run.sh
+<tag> <fps> (testsave/save_0, quest 605 area 1, MHGU_DUMMY at DIST, hidden, its own exe in bin/), seq_valor.sh (VBIT=1
+pokes the Valor state, Spirit Gauge player +0x2780 = 100), seq_rates.sh (FL rates live), local117.py (each test's blade
+in the hunter's frame; needs MHGU_PLCOLL=2 MHGU_COLLTRACE=1: dummy.c now traces our hunter's shape tests too and logs
+its position and heading), rates.py, seq_cjact.sh (SAVES=saves_glav). MHGU_ATKSTEP_GRID=1 brings back the 11-28 rule.
+Not checked: the real counter against a monster's hit after this (plact only), a reporter's own setup; quest 605's
+monster is too large to show the miss (its head sits behind a hunter 300 cm away), so the evidence is the geometry.
 
 Start in an area (2026-11-18, debug, runtime/hle/quickhunt.c): MHGU_START_AREA=<n> starts every hunt in area n of its map, by replacing the area the random start picked (town +0xc9, copied to sGameControl +0x49 by the town's move 0x8bdfd0 when departing) for low rank's camp too. With MHGU_QUICKHUNT=<quest>, straight from start-up into that area, e.g. MHGU_QUICKHUNT=204 MHGU_START_AREA=8 (Harvest Tour: Arctic Ridge). Checked on that: the game's pick was area 0, the hunter arrived on the snowfield of area 8 ("hunter in area 8" in the camera trace). An area number the map doesn't have is not checked. Not a teleport: it only acts when departing.
 
@@ -1748,6 +1832,26 @@ refuses RWX memory keeps the interpreter (jit_tls, logged).
   side by side (Equipment Box, 1080p): better, but the stretched one reads more easily for some, so it stays an option
   ("Bold text"; its help names dyslexia).
 
+## The village walk's lurch: [Graphics] FixWalkCycle (2026-12-05)
+
+- Walking in the village, the hunter, and the camera that follows them, lurched forward once every stride (every 1.23 s
+  of game time, at any frame rate). The cause is the game's data: the root motion of lco_3 motion 2
+  (player\mot\co\lco_3 in arc/player/lobby/com.arc, codec 4) moves the hunter 2.73 units a frame until frame 103 of
+  the loop (36..110), then 2.87 3.15 4.71 3.89 2.56 2.56 2.38: the keys from frame 103 to 109 are dense and uneven.
+  Player snapshots (the hunter's +0x40 at every update) matched the decoded keys to 0.05.
+- runtime/hle/walkcycle.c fixes it in memory as the game loads a motion list (rMotionList::load 0xd49e78, after the
+  file's offsets are made pointers): only a root track whose 30 keys and bounds hash (FNV-1a) to the game's data is
+  changed, and the result must hash to the data that was tested, or the keys are put back. The keys at frames 103-107
+  and 109 go onto the straight line between the keys at frames 96 and 110, which are kept: 2.95 units a frame to the
+  loop's end, the loop's displacement (212.3) and so the walking speed unchanged, the same keys and bytes. A mod that
+  changes the walk is left as it is. (The first version, PR #532, wrote the fixed entry to cache/datafix as a partial
+  archive under the mods at start; the in-memory one gives the same keys, checked against that version's tested file
+  hash, with no files and no RomFS layer.)
+- [Graphics] FixWalkCycle (default On, in the settings menu's Graphics tab, after a restart; MHGU_FIX_WALK=0/1
+  overrides it).
+- Checked in the game: no lurch left in 600 updates (16 before). A scan of every motion in lobby/com.arc found no other
+  root track like it. Not checked: other regions' or versions' data (a different hash leaves the track as it is).
+
 ## 5.1 surround output: [Audio] Output (2026-11-14)
 
 - MHGU always mixes in 5.1: its device sink has six inputs (FL FR FC LFE BL BR, the final mix's buffers 0-5) and it
@@ -1851,7 +1955,7 @@ refuses RWX memory keeps the interpreter (jit_tls, logged).
   fwprintf before and so never reached log.txt or logcat. The Makefile now rebuilds the FSR C++ objects when those
   forced headers change (header dependencies aren't tracked). Next: that log from the reporter.
 
-## Steam Deck: terrain flickering black in Deserted Island area 6 (issue #232, fixed 2026-11-25)
+## Steam Deck: terrain flickering black in Deserted Island area 6 (issue #232, fixed 2026-11-25, again 2026-12-05)
 
 - Symptom (RADV only: Steam Deck, Mesa 26.0.0-devel VANGOGH): terrain and its decals, sometimes parts of monsters,
   flicker black for a frame, two or three times every few seconds. Either a square around the hunter or everything but
@@ -1878,6 +1982,14 @@ refuses RWX memory keeps the interpreter (jit_tls, logged).
   MHGU_VK_BIAS_SYNC=1 / 0 turns it on / off on any driver. Cost on the Deck (paused in area 6, gpuprof): GPU busy
   5.34 -> 5.92 ms a frame, 60 fps unchanged. Off on the R9 (AMD's Windows driver). Checked on the Deck: rock broken,
   small monsters around, the pause screen: no flicker.
+- Still there in 0.20.3 - 0.21.4 (2026-12-05), with the workaround on: reports from Deserted Island harvest tours (Hub
+  10201 on an LCD Deck with Mesa 26.1.99; on the user's Deck in area 6 after a while, no rock needed). Repro now:
+  MHGU_QUICKHUNT=822 (Harvest Tour: Deserted Island, Village high rank) MHGU_START_AREA=6, pause where it flickers.
+  Bisected live again (MHGU_CONTROL "biassync" modes, temporary): a barrier before every draw and clear of a depth-only
+  pass hid it; the 0.20.3 rule didn't (switching back brought it straight back); adding depth / stencil state changes
+  didn't; adding program changes (st.program differs from the draw before) did. RADV_DEBUG=nobinning didn't (this
+  Mesa has no switch for out-of-order rasterization). So the workaround now also starts a new pass where a depth-only
+  pass's program changes. Cost (paused, gpuprof, 3D at 1920x1080): GPU busy 15.0 -> 15.75 ms a frame.
 
 ## Switch 2 controllers on Windows: SDL3 built with libusb (2026-11-26)
 
@@ -2121,6 +2233,17 @@ matter for this. Checked with quest 101: 85 partial arcs (9 MB, in place of 237 
 of them reached the hunt, the same 88 arcs read as without mods, a weapon texture changed on screen. Merged arcs are
 full size in cache/arcmerge, and old ones aren't removed. A start with the merges cached reads only the entry tables,
 unless a second mod changes the same arc (then all three files are read again, to report overlaps).
+
+nativeNX/partial/ (romfs.c take_partial / keep_partial / apply_partial, 2026-12-05, uncommitted): a mod's
+romfs/nativeNX/partial/<folder>/<path under nativeNX> archives merge over nativeNX/<path>, after the mod's other files,
+folders in alphabetical order (case ignored), and never take the file's place (File.partial = 3; one that can't be
+merged is logged and left out; files that aren't archives, or archives the game hasn't, are dropped with a log line).
+It's the layout of the emulators' "Partial Archives" Forge plugin (C:\MHGURecompile\partial-forge, no repo, notes in
+its NOTES.md): an emulator's LayeredFS puts a mod's file in the game's place, so a trimmed archive at the game's own
+path can't be completed there. forge.c doesn't start a plugin named "Partial Archives"; MHGU_FORGE_PARTIAL=1 starts
+it and leaves nativeNX/partial/ as plain files (tests). Checked: the user's four trimmed mods moved into partial/
+folders (7929 archives) give the same 7927 merges in cache/arcmerge, byte for byte, as an independent Python merge;
+quest 101 reached (scratch-partial).
 
 Forge plugins (runtime/forge.c, interp.c; 2026-10-21): Forge (github.com/Fexty12573/forge) is a loader for code mods:
 its own module (exefs subsdk9) loads .nro plugins from the RomFS folder nativeNX/plugins/ and gives them hooks,
