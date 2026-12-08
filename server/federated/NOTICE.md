@@ -50,14 +50,21 @@ protocol 0x5802, the old HUBS answer) was checked against
 [SDK1175/MHXXRecomp](https://github.com/SDK1175/MHXXRecomp), an MIT-licensed
 fork of MHGU Recomp; the MH Rise one (lobby protocol 1, link protocol 0x5201 /
 0x5202, the old HUBS answer) against
-[MHRelink/MHRise-Relink](https://github.com/MHRelink/MHRise-Relink) (GPL-3.0).
-No source code from either project is included in this directory; the Go, Python
-and Rust implementations here were written from the wire protocol. If either
+[MHRelink/MHRise-Relink](https://github.com/MHRelink/MHRise-Relink) (GPL-3.0);
+and the MH3U/MH4U one (link protocols 0x3401/0x3402 and 0x3501/0x3502 per region,
+the old HUBS answer) against
+[MHRelink/MH3G-Relink](https://github.com/MHRelink/MH3G-Relink) and
+[MHRelink/MH4G-Relink](https://github.com/MHRelink/MH4G-Relink) (GPL-3.0).
+No source code from these projects is included in this directory; the Go, Python
+and Rust implementations here were written from the wire protocol. If any
 runtime is merged later, its license notice must be kept with it.
 
 这里用到的 MHXX 线协议（大厅协议 2、16 字节 port id、链接协议 0x5802、旧 HUBS 应答）是
 对照 [SDK1175/MHXXRecomp](https://github.com/SDK1175/MHXXRecomp)（MHGU Recomp 的 MIT 分支）
 核对的；MH Rise 的线协议（大厅协议 1、链接协议 0x5201 / 0x5202、旧 HUBS 应答）对照
-[MHRelink/MHRise-Relink](https://github.com/MHRelink/MHRise-Relink)（GPL-3.0）核对。
-本目录没有包含这两个项目的源码，三套实现是照协议独立编写的；如果以后合并任一运行时，
+[MHRelink/MHRise-Relink](https://github.com/MHRelink/MHRise-Relink)（GPL-3.0）核对；
+MH3U / MH4U 的（按区域 0x3401/0x3402 与 0x3501/0x3502、旧 HUBS 应答）对照
+[MHRelink/MH3G-Relink](https://github.com/MHRelink/MH3G-Relink) 与
+[MHRelink/MH4G-Relink](https://github.com/MHRelink/MH4G-Relink)（GPL-3.0）核对。
+本目录没有包含这些项目的源码，三套实现是照协议独立编写的；如果以后合并任一运行时，
 必须保留其许可证声明。

@@ -8,7 +8,9 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass, field
 
-from .protocol import PROTO_MHXX, PROTO_RISE1, PROTO_RISE2
+from .protocol import (
+    PROTO_MH3U_EU, PROTO_MH3U_US, PROTO_MH4U_EU, PROTO_MH4U_US, PROTO_MHXX, PROTO_RISE1, PROTO_RISE2,
+)
 
 
 @dataclass
@@ -31,7 +33,8 @@ class Settings:
     def serves(self, proto: int) -> bool:
         # MHXX's and MH Rise's link protocols are far above MHGU's, so the range that keeps other ports out
         # would refuse them. They are served on their own: the lobby and link protocols tell the games apart.
-        if proto in (PROTO_MHXX, PROTO_RISE1, PROTO_RISE2):
+        if proto in (PROTO_MHXX, PROTO_RISE1, PROTO_RISE2,
+                     PROTO_MH4U_US, PROTO_MH4U_EU, PROTO_MH3U_US, PROTO_MH3U_EU):
             return True
         return proto >= self.min_proto and (self.max_proto == 0 or proto <= self.max_proto)
 

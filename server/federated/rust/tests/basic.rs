@@ -96,6 +96,36 @@ async fn host_list_join_tcp() {
     tokio::time::sleep(Duration::from_millis(10)).await;
 }
 
+// MH3U / MH4U use their own per-region link protocols and the old HUBS form.
+#[tokio::test]
+async fn mh3g_4g_old_hubs_form() {
+    let cfg = Config { addr: "127.0.0.1:0".into(), control: "127.0.0.1:0".into(), identity_file: String::new(), ..Config::default() };
+    let srv = Server::bind(cfg).await.unwrap();
+    let addr = srv.addr();
+
+    for proto in [p::PROTO_MH4U_US, p::PROTO_MH3U_US] {
+        let mut host = TcpStream::connect(addr).await.unwrap();
+        host.write_all(&frame(p::T_HOST, &[&header(proto, 0), &info(10)])).await.unwrap();
+        let (t, hp) = read_frame(&mut host).await;
+        assert_eq!(t, p::T_HOSTED);
+        let id = u64::from_le_bytes(hp[..8].try_into().unwrap());
+
+        let mut list = TcpStream::connect(addr).await.unwrap();
+        list.write_all(&frame(p::T_LIST, &[&header(proto, 0)])).await.unwrap();
+        let (t, lp) = read_frame(&mut list).await;
+        assert_eq!(t, p::T_HUBS);
+        assert_eq!(u32::from_le_bytes(lp[..4].try_into().unwrap()), 1);
+        assert_eq!(u64::from_le_bytes(lp[4..12].try_into().unwrap()), id);
+        assert_eq!(lp.len(), 4 + 8 + p::NETINFO_SIZE);
+    }
+
+    let mut glist = TcpStream::connect(addr).await.unwrap();
+    glist.write_all(&frame(p::T_LIST, &[&header(4, 0)])).await.unwrap();
+    let (t, gp) = read_frame(&mut glist).await;
+    assert_eq!(t, p::T_HUBS4);
+    assert_eq!(u32::from_le_bytes(gp[..4].try_into().unwrap()), 0);
+}
+
 // MH Rise hosts under 0x5201/0x5202 and expects the old HUBS form; its hubs stay apart from MHGU's.
 #[tokio::test]
 async fn mh_rise_old_hubs_form_and_separate_group() {

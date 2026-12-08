@@ -16,24 +16,28 @@ Shared documents:
 All implementations keep the game-facing protocol identical to
 [`../original/`](../original/).
 
-## Three games on one port
+## Five games on one port
 
 Every implementation accepts Monster Hunter Generations Ultimate, Monster Hunter
-XX and Monster Hunter Rise on the same game port, and tells them apart by the
-lobby and link protocols in the request header:
+XX, Monster Hunter Rise, MH3U (3G) and MH4U (4G) on the same game port, and tells
+them apart by the lobby and link protocols in the request header:
 
 | Game | Lobby protocol | Link protocol | List answer |
 |---|---|---|---|
 | MHGU 1.4.0 | 1 (24-byte header) | 3 / 4 | HUBS4 (link protocol 4 and later) |
 | MHXX 1.5.1 | 2 (40-byte header, 16-byte port id) | 0x5802 | HUBS (the old form) |
 | MH Rise | 1 (24-byte header) | 0x5201 / 0x5202 | HUBS (the old form) |
+| MH3U (3G) | 1 (24-byte header) | 0x3501 / 0x3502 (USA / Europe) | HUBS (the old form) |
+| MH4U (4G) | 1 (24-byte header) | 0x3401 / 0x3402 (USA / Europe) | HUBS (the old form) |
 
-Hubs of each game are kept in their own link-protocol groups, so none appears in
-another game's list. MH Rise hosts and searches under both of its link protocols
-itself; the server needs no pool for them. The MHXX and MH Rise protocol details were checked against
-[SDK1175/MHXXRecomp](https://github.com/SDK1175/MHXXRecomp) (MIT) and
-[MHRelink/MHRise-Relink](https://github.com/MHRelink/MHRise-Relink) (GPL-3.0);
-no code from either is used here — see [`NOTICE.md`](NOTICE.md).
+Hubs of each game and region are kept in their own link-protocol groups, so none
+appears in another's list. MH Rise hosts and searches under both of its link
+protocols itself; the server needs no pool for them. The MHXX, MH Rise, MH3U and MH4U protocol details were checked against
+[SDK1175/MHXXRecomp](https://github.com/SDK1175/MHXXRecomp) (MIT),
+[MHRelink/MHRise-Relink](https://github.com/MHRelink/MHRise-Relink),
+[MHRelink/MH3G-Relink](https://github.com/MHRelink/MH3G-Relink) and
+[MHRelink/MH4G-Relink](https://github.com/MHRelink/MH4G-Relink) (GPL-3.0); no
+code from them is used here — see [`NOTICE.md`](NOTICE.md).
 
 ## License
 

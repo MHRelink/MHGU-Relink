@@ -69,6 +69,28 @@ class ServerTests(unittest.IsolatedAsyncioTestCase):
         finally:
             await host.close()
 
+    async def test_mh3g_4g_list(self):
+        for proto in (P.PROTO_MH4U_US, P.PROTO_MH3U_US):
+            host = await connect(self.server.addr[1])
+            try:
+                await host.send(P.T_HOST, header(proto, 0), info(10))
+                typ, payload = await host.read()
+                self.assertEqual(typ, P.T_HOSTED)
+                hub_id = struct.unpack("<Q", payload[:8])[0]
+                conn = await connect(self.server.addr[1])
+                try:
+                    await conn.send(P.T_LIST, header(proto, 0))
+                    typ, p = await conn.read()
+                    self.assertEqual(typ, P.T_HUBS)  # the old HUBS form, as for Rise and XX
+                    self.assertEqual(struct.unpack("<I", p[:4])[0], 1)
+                    self.assertEqual(struct.unpack("<Q", p[4:12])[0], hub_id)
+                    self.assertEqual(len(p), 4 + 8 + P.NETINFO_SIZE)
+                finally:
+                    await conn.close()
+            finally:
+                await host.close()
+        self.assertEqual(await list_hubs(self.server), [])  # MHGU never sees them
+
     async def test_join_tcp_and_udp(self):
         host, _ = await host_hub(self.server, session=9)
         player = await connect(self.server.addr[1])

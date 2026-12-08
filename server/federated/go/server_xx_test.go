@@ -114,6 +114,31 @@ func TestMHRiseList(t *testing.T) {
 	}
 }
 
+// MH3U and MH4U also use the old HUBS form, under their own per-region link protocols.
+func TestMH3G4GList(t *testing.T) {
+	s := start(t, nil)
+	for _, proto := range []uint16{protoMH4UUS, protoMH3UUS} {
+		c := dial(t, s)
+		send(t, c, tHost, header(proto, 5), testInfo(1))
+		id := binary.LittleEndian.Uint64(expect(t, c, tHosted))
+		l := dial(t, s)
+		send(t, l, tList, header(proto, 5))
+		p := expect(t, l, tHubs)
+		if n := binary.LittleEndian.Uint32(p); n != 1 {
+			t.Fatalf("%#x sees %d hub(s), want 1", proto, n)
+		}
+		if got := binary.LittleEndian.Uint64(p[4:]); got != id {
+			t.Fatalf("%#x listed hub %d, want %d", proto, got, id)
+		}
+		if want := 4 + 8 + netInfoSize; len(p) != want {
+			t.Fatalf("%#x answer is %d bytes, want %d (the old HUBS form)", proto, len(p), want)
+		}
+	}
+	if hubs := list(t, s, 4, 5); len(hubs) != 0 {
+		t.Fatalf("MHGU sees MH3U/MH4U hubs: %v", hubs)
+	}
+}
+
 // An unknown lobby protocol is refused with errVersion, not read as MHGU's.
 func TestUnknownLobbyProtocol(t *testing.T) {
 	s := start(t, nil)

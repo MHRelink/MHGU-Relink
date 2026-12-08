@@ -70,6 +70,10 @@ const (
 	protoMHXX    = 0x5802 // MHXX 1.5.1's link protocol ('X'<<8 | 2), far above MHGU's
 	protoRise1   = 0x5201 // MH Rise before UDP links ('R'<<8 | 1)
 	protoRise2   = 0x5202 // MH Rise ('R'<<8 | 2)
+	protoMH4UUS  = 0x3401 // MH4U / 4G, USA (this port's region number)
+	protoMH4UEU  = 0x3402 // MH4U / 4G, Europe
+	protoMH3UUS  = 0x3501 // MH3U / 3G, USA
+	protoMH3UEU  = 0x3502 // MH3U / 3G, Europe
 	netInfoSize  = 0x480
 	maxFrame     = 4096
 
@@ -337,10 +341,10 @@ type Settings struct {
 
 // serves: whether games of this link protocol are served (MinProto up to MaxProto).
 func (st Settings) serves(proto uint16) bool {
-	// MHXX's and MH Rise's link protocols are far above MHGU's, so the range that keeps other ports out would
-	// refuse them. They are served on their own: the lobby protocol and link protocol tell the games apart (handle).
+	// The other ports' link protocols are above MHGU's, so the range that keeps unknown buses out would refuse
+	// them. Each is served on its own: the link protocol tells the games (and regions) apart.
 	switch proto {
-	case protoMHXX, protoRise1, protoRise2:
+	case protoMHXX, protoRise1, protoRise2, protoMH4UUS, protoMH4UEU, protoMH3UUS, protoMH3UEU:
 		return true
 	}
 	return proto >= st.MinProto && (st.MaxProto == 0 || proto <= st.MaxProto)
@@ -768,9 +772,9 @@ func (s *Server) handle(c *net.TCPConn) {
 		return
 	}
 	body := p[hs:]
-	// Session codes, HUBS4, FIND and PRESENCE are MHGU's (lobby protocol 1, link protocol 4 up to 0x5201).
-	// MHXX (lobby protocol 2, link protocol 0x5802) and MH Rise (0x5201/0x5202) still use the old HUBS form.
-	v4 := lobby == serverProto && proto >= protoSessions && proto < protoRise1
+	// Session codes, HUBS4, FIND and PRESENCE are MHGU's (lobby protocol 1, link protocol 4 up to 0x3401).
+	// MHXX (0x5802), MH Rise (0x5201/0x5202) and MH3U/MH4U (0x3401/0x3402/0x3501/0x3502) use the old HUBS form.
+	v4 := lobby == serverProto && proto >= protoSessions && proto < protoMH4UUS
 	switch t {
 	case tList:
 		if !s.allowRequest(ip) {
