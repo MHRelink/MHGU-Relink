@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-only
+
 //! HTTP surface: well-known, status API, admin token/log/approve, LAN beacons and state.
 
 use std::time::{Duration, SystemTime, UNIX_EPOCH};

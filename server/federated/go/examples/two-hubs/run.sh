@@ -1,4 +1,6 @@
 #!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-only
+
 # Start two federated Go hub servers on this machine and wait for Ctrl-C.
 set -eu
 here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)

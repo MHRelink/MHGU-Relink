@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: GPL-3.0-only
+
 """MHGU hub server (Python + MHGF federation)."""
 
 from .config import Config, Peer, Settings

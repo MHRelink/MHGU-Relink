@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-only
+
 // Hub federation (MHGF v3, with v2 available under -federation-min-version 2).
 //
 // A client still talks to one server. That server lists a peer's hubs under an alias it invents, and a

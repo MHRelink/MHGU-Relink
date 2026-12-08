@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-only
+
 // MHGF v3: TLS 1.3 control plane, HELLO3, origin-signed hub advertisements and signed peer
 // introductions. See docs/FEDERATION-V3.md.
 //

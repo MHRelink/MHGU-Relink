@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: GPL-3.0-only
+
 """Configuration, live settings and federation peers."""
 
 from __future__ import annotations

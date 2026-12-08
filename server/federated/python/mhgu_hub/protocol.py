@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: GPL-3.0-only
+
 """Wire formats of the MHGU hub server protocol and MHGF federation.
 
 Keep these byte-for-byte identical to server/ (Go), server/federated/go/ (Go) and

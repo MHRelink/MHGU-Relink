@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-only
+
 //! MHGU hub server — MHGF v3 core.
 //!
 //! The game-facing protocol is the same as `server/original/` (MHGS/MHGR, LIST/HOST/

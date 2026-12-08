@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: GPL-3.0-only
+
 """MHGF v3 signed advertisements: HubAd and PeerAd.
 
 Wire formats follow ``docs/FEDERATION-V3.md`` section 4 and stay byte-compatible

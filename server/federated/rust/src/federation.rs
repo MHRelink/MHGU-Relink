@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-only
+
 //! MHGF v3 federation: TLS control connections, HELLO3, signed hub ads and proxied joins.
 
 use std::collections::{HashMap, HashSet};

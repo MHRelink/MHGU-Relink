@@ -674,6 +674,12 @@ cimgui와 Dear ImGui, AMD의 FidelityFX SDK(FSR 3.1), FSR-Vulkan을 함께 포�
 `THIRD_PARTY_NOTICES`를 참고하세요. 이 라이선스는 게임이나 게임 코드에는 적용되지 않으며,
 빌드로 만들어지는 리컴파일된 게임 코드(`mhgugame.dll` / `mhgugame.so`)에도 적용되지 않습니다.
 
+예외는 `server/federated/`의 연합 허브 서버입니다. 이들은 GNU 일반 공중 사용 허가서
+버전 3(이 버전만, `GPL-3.0-only`)로 배포됩니다. `server/federated/LICENSE`와
+`server/federated/NOTICE.md`를 참고하세요. `server/original/`의 원본 서버와
+MHGU Recomp의 나머지 코드는 계속 MIT이며, Go 연합 서버가 파생된 코드의 MIT 고지는
+`server/federated/LICENSE-MIT`에 보존되어 있습니다.
+
 ## 법적 고지
 
 이 프로젝트는 Capcom 또는 Nintendo와 제휴 관계가 없으며, 이들의 승인을 받지 않았습니다. Monster Hunter는 Capcom의 상표입니다.

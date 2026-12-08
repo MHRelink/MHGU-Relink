@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: GPL-3.0-only
+
 """Ed25519 server identity and the ed25519:<fingerprint> id."""
 
 from __future__ import annotations

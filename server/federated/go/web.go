@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-only
+
 // Web UI: /.well-known/mhgu-federation, a small hub status API, and a minimal admin page.
 package main
 

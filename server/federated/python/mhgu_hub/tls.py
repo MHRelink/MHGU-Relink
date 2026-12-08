@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: GPL-3.0-only
+
 """TLS 1.3 for the MHGF v3 control plane.
 
 A throwaway self-signed certificate is derived from the Ed25519 server identity

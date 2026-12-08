@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-only
+
 //! Wire formats shared by the game-facing hub protocol and MHGF v3.
 //!
 //! Game-facing constants must stay byte-for-byte identical to `server/original/server.go`.

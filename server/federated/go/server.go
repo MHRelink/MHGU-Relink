@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-only
+
 // The lobby / relay server for MHGURecomp's Local Play over the internet (runtime/net/ldn.c "internet hubs").
 //
 // A hub's host keeps one connection here (HOST): its hub is listed for players with the same matchmaking key and

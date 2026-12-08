@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-only
+
 // peer-probe is a standard-library-only example of the MHGF v3 control protocol.
 // See docs/FEDERATION.md for the wire format and a local example.
 package main

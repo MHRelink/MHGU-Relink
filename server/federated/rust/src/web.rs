@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-only
+
 //! Small HTTP/1.1 UI: `/.well-known/mhgu-federation`, `/api/hubs`, `/admin` and `/admin/log`.
 //!
 //! No framework: one request per connection, `Content-Length` always set and `Connection: close`.

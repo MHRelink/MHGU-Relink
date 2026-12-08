@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: GPL-3.0-only
+
 """The hub server: client protocol, TCP splice, UDP relay and PRESENCE."""
 
 from __future__ import annotations

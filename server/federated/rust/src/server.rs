@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-only
+
 //! Async hub server: the game-facing protocol from `server/original/server.go`.
 //! Federation v3 is layered on top in later modules.
 

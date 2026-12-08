@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-only
+
 // The server's Ed25519 identity: the key behind "ed25519:<fingerprint>".
 //
 // The seed is a 32-byte file (-identity, default mhgu-hub.identity), made on first start. The id is

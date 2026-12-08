@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: GPL-3.0-only
+
 FROM golang:1.22-alpine AS build
 WORKDIR /src
 COPY . .

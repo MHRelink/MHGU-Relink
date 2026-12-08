@@ -490,6 +490,8 @@ Arch 没有 `vk_mem_alloc.h` 的软件包；MSYS2 的那个（3.4.0）就是 Win
 
 MHGU Recomp 自身的代码采用 MIT 许可证（`LICENSE`）。它基于 LAS Recomp 和 Forge 的代码，并附带 cimgui 和 Dear ImGui、AMD 的 FidelityFX SDK（FSR 3.1）以及 FSR-Vulkan，它们同样采用 MIT 许可证：见 `THIRD_PARTY_NOTICES`。该许可证不涵盖游戏本身或其代码，包括构建时生成的重编译游戏代码（`mhgugame.dll` / `mhgugame.so`）。
 
+例外是 `server/federated/` 下的联邦服务端：它们以 GNU 通用公共许可证第 3 版、且仅限此版本（`GPL-3.0-only`）发布，见 `server/federated/LICENSE` 与 `server/federated/NOTICE.md`。`server/original/` 下的原始服务端以及 MHGU Recomp 的其余代码仍为 MIT；联邦 Go 服务端所基于代码的 MIT 声明保留在 `server/federated/LICENSE-MIT`。
+
 ## 法律声明
 
 本项目与 Capcom 或任天堂无关，也未获得其认可。Monster Hunter 是 Capcom 的商标。本仓库不包含任何游戏代码、数据或密钥；构建过程会从你提供的副本中读取它们。请购买正版游戏，支持开发者。

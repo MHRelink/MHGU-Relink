@@ -706,6 +706,12 @@ bundles cimgui and Dear ImGui, AMD's FidelityFX SDK (FSR 3.1) and FSR-Vulkan, al
 `THIRD_PARTY_NOTICES`. The license does not cover
 the game or its code, including the recompiled game code a build produces (`mhgugame.dll` / `mhgugame.so`).
 
+The federated hub servers under `server/federated/` are the one exception: they are
+released under the GNU General Public License, version 3 only (`GPL-3.0-only`) — see
+`server/federated/LICENSE` and `server/federated/NOTICE.md`. The original hub server in
+`server/original/` and the rest of MHGU Recomp remain MIT; the MIT notice for the code
+the federated Go server derives from is kept in `server/federated/LICENSE-MIT`.
+
 ## Legal
 
 This project is not affiliated with or endorsed by Capcom or Nintendo. Monster Hunter is a trademark of Capcom. The

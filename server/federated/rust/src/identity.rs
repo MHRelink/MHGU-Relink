@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-only
+
 //! Ed25519 server identity and the `ed25519:<fingerprint>` id used by MHGF v3.
 
 use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
