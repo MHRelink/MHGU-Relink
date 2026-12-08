@@ -16,21 +16,24 @@ Shared documents:
 All implementations keep the game-facing protocol identical to
 [`../original/`](../original/).
 
-## Both games on one port
+## Three games on one port
 
-Every implementation accepts Monster Hunter Generations Ultimate and Monster
-Hunter XX on the same game port, and tells them apart by the lobby protocol in
-the request header:
+Every implementation accepts Monster Hunter Generations Ultimate, Monster Hunter
+XX and Monster Hunter Rise on the same game port, and tells them apart by the
+lobby and link protocols in the request header:
 
 | Game | Lobby protocol | Link protocol | List answer |
 |---|---|---|---|
 | MHGU 1.4.0 | 1 (24-byte header) | 3 / 4 | HUBS4 (link protocol 4 and later) |
 | MHXX 1.5.1 | 2 (40-byte header, 16-byte port id) | 0x5802 | HUBS (the old form) |
+| MH Rise | 1 (24-byte header) | 0x5201 / 0x5202 | HUBS (the old form) |
 
-Hubs of the two games are kept in separate link-protocol groups, so neither
-appears in the other's list. The MHXX protocol details were checked against
-[SDK1175/MHXXRecomp](https://github.com/SDK1175/MHXXRecomp) (MIT); no code from
-it is used here — see [`NOTICE.md`](NOTICE.md).
+Hubs of each game are kept in their own link-protocol groups, so none appears in
+another game's list. MH Rise hosts and searches under both of its link protocols
+itself; the server needs no pool for them. The MHXX and MH Rise protocol details were checked against
+[SDK1175/MHXXRecomp](https://github.com/SDK1175/MHXXRecomp) (MIT) and
+[MHRelink/MHRise-Relink](https://github.com/MHRelink/MHRise-Relink) (GPL-3.0);
+no code from either is used here — see [`NOTICE.md`](NOTICE.md).
 
 ## License
 

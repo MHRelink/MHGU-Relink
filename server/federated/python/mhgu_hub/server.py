@@ -334,9 +334,10 @@ class Server:
                 await P.send_error(writer, P.ERR_VERSION)
                 return
             body = payload[header.size :]
-            # Session codes, HUBS4, FIND and PRESENCE are MHGU's (lobby protocol 1, link protocol 4 and later).
-            # MHXX sends lobby protocol 2 and link protocol 0x5802, but its list is still the old HUBS form.
-            v4 = header.server_proto == P.SERVER_PROTO and header.link_proto >= P.PROTO_SESSIONS
+            # Session codes, HUBS4, FIND and PRESENCE are MHGU's (lobby protocol 1, link protocol 4 up to 0x5201).
+            # MHXX (0x5802) and MH Rise (0x5201/0x5202) still use the old HUBS form.
+            v4 = (header.server_proto == P.SERVER_PROTO
+                  and P.PROTO_SESSIONS <= header.link_proto < P.PROTO_RISE1)
             if typ == P.T_LIST:
                 if not self.allow_request(ip):
                     await P.send_error(writer, P.ERR_BUSY)

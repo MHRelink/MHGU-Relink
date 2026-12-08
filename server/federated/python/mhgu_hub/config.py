@@ -8,7 +8,7 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass, field
 
-from .protocol import PROTO_MHXX
+from .protocol import PROTO_MHXX, PROTO_RISE1, PROTO_RISE2
 
 
 @dataclass
@@ -29,9 +29,9 @@ class Settings:
     separate_phones: bool = True
 
     def serves(self, proto: int) -> bool:
-        # MHXX's link protocol is far above MHGU's, so the range that keeps other ports out would refuse it.
-        # It is served on its own: the lobby protocol in the request tells the two games apart.
-        if proto == PROTO_MHXX:
+        # MHXX's and MH Rise's link protocols are far above MHGU's, so the range that keeps other ports out
+        # would refuse them. They are served on their own: the lobby and link protocols tell the games apart.
+        if proto in (PROTO_MHXX, PROTO_RISE1, PROTO_RISE2):
             return True
         return proto >= self.min_proto and (self.max_proto == 0 or proto <= self.max_proto)
 

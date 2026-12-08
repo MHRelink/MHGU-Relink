@@ -705,7 +705,7 @@ impl Server {
         let body = &payload[header.size..];
         // Session codes, HUBS4, FIND and PRESENCE are MHGU's (lobby protocol 1, link protocol 4 and later).
         // MHXX sends lobby protocol 2 and link protocol 0x5802, but its list is still the old HUBS form.
-        let v4 = header.server_proto == p::SERVER_PROTO && header.link_proto >= 4;
+        let v4 = header.server_proto == p::SERVER_PROTO && header.link_proto >= 4 && header.link_proto < p::PROTO_RISE1;
         match typ {
             p::T_LIST => self.list(&mut stream, header.link_proto, header.room, v4).await,
             p::T_HOST => self.host(stream, header.link_proto, header.room, body).await,

@@ -68,6 +68,8 @@ const (
 	headerSize   = 24
 	headerSize2  = 40
 	protoMHXX    = 0x5802 // MHXX 1.5.1's link protocol ('X'<<8 | 2), far above MHGU's
+	protoRise1   = 0x5201 // MH Rise before UDP links ('R'<<8 | 1)
+	protoRise2   = 0x5202 // MH Rise ('R'<<8 | 2)
 	netInfoSize  = 0x480
 	maxFrame     = 4096
 
@@ -335,9 +337,10 @@ type Settings struct {
 
 // serves: whether games of this link protocol are served (MinProto up to MaxProto).
 func (st Settings) serves(proto uint16) bool {
-	// MHXX's link protocol is far above MHGU's (0x5802), so the range that keeps other ports out would refuse it.
-	// It is served on its own: the lobby protocol in the request tells the two games apart (handle).
-	if proto == protoMHXX {
+	// MHXX's and MH Rise's link protocols are far above MHGU's, so the range that keeps other ports out would
+	// refuse them. They are served on their own: the lobby protocol and link protocol tell the games apart (handle).
+	switch proto {
+	case protoMHXX, protoRise1, protoRise2:
 		return true
 	}
 	return proto >= st.MinProto && (st.MaxProto == 0 || proto <= st.MaxProto)
@@ -765,9 +768,9 @@ func (s *Server) handle(c *net.TCPConn) {
 		return
 	}
 	body := p[hs:]
-	// Session codes, HUBS4, FIND and PRESENCE are MHGU's (lobby protocol 1, link protocol 4 and later). MHXX
-	// sends lobby protocol 2 and link protocol 0x5802, but its list is still the old HUBS form.
-	v4 := lobby == serverProto && proto >= protoSessions
+	// Session codes, HUBS4, FIND and PRESENCE are MHGU's (lobby protocol 1, link protocol 4 up to 0x5201).
+	// MHXX (lobby protocol 2, link protocol 0x5802) and MH Rise (0x5201/0x5202) still use the old HUBS form.
+	v4 := lobby == serverProto && proto >= protoSessions && proto < protoRise1
 	switch t {
 	case tList:
 		if !s.allowRequest(ip) {

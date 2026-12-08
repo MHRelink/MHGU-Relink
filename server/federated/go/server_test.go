@@ -159,20 +159,26 @@ func TestMinProto(t *testing.T) {
 	}
 }
 
-// MaxProto: by default (100) a nonsensical protocol is refused for every request, MHGURecomp's
-// protocols up to 100 are served, and 0 serves any. Lowering it while the server runs takes the newer hubs off.
+// MaxProto: by default (100) a protocol of another port (MH4U's 0x4D01) is refused for every request;
+// MHGURecomp's protocols up to 100 and MHXX/MH Rise's own are served; 0 serves any. Lowering it while the
+// server runs takes the newer MHGU-compatible hubs off.
 func TestMaxProto(t *testing.T) {
-	const rise = 0x5201
-	s := start(t, nil)
+	const unknown = 0x4D01
+	s := start(t, func(c *Config) { c.MaxHubsPerIP = 20 })
 	for _, r := range []struct {
 		typ  byte
 		body []byte
 	}{{tList, nil}, {tHost, testInfo(1)}, {tJoin, u64(1)}, {tAttach, u64(1)}} {
 		c := dial(t, s)
-		send(t, c, r.typ, header(rise, 0), r.body)
+		send(t, c, r.typ, header(unknown, 0), r.body)
 		if code := binary.LittleEndian.Uint32(expect(t, c, tError)); code != errVersion {
 			t.Fatalf("request %d: error %d", r.typ, code)
 		}
+	}
+	for _, p := range []uint16{protoMHXX, protoRise1, protoRise2} { // their own protocols, above max-proto
+		c := dial(t, s)
+		send(t, c, tHost, header(p, 0), testInfo(1))
+		expect(t, c, tHosted)
 	}
 	for _, p := range []uint16{3, 100} {
 		c := dial(t, s)
@@ -185,7 +191,7 @@ func TestMaxProto(t *testing.T) {
 
 	open := start(t, func(c *Config) { c.MaxProto = 0 })
 	c := dial(t, open)
-	send(t, c, tHost, header(rise, 0), testInfo(1))
+	send(t, c, tHost, header(unknown, 0), testInfo(1))
 	expect(t, c, tHosted)
 
 	if n := s.Apply(Settings{MinProto: 0, MaxProto: 50, SeparatePhones: true}); n != 1 {

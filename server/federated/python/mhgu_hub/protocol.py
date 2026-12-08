@@ -18,6 +18,8 @@ SERVER_PROTO2 = 2  # MHXX's: a 16-byte port id after the room, header 40
 HEADER_SIZE = 24
 HEADER_SIZE2 = 40
 PROTO_MHXX = 0x5802  # MHXX 1.5.1's link protocol, far above MHGU's
+PROTO_RISE1 = 0x5201  # MH Rise before UDP links
+PROTO_RISE2 = 0x5202  # MH Rise
 NETINFO_SIZE = 0x480
 MAX_FRAME = 4096
 

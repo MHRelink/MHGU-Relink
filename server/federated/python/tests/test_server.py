@@ -48,6 +48,27 @@ class ServerTests(unittest.IsolatedAsyncioTestCase):
             await gu.close()
             await xx.close()
 
+    async def test_mh_rise_list(self):
+        host = await connect(self.server.addr[1])
+        try:
+            await host.send(P.T_HOST, header(P.PROTO_RISE2, 0), info(9))
+            typ, payload = await host.read()
+            self.assertEqual(typ, P.T_HOSTED)
+            rise2 = struct.unpack("<Q", payload[:8])[0]
+            conn = await connect(self.server.addr[1])
+            try:
+                await conn.send(P.T_LIST, header(P.PROTO_RISE2, 0))
+                typ, p = await conn.read()
+                self.assertEqual(typ, P.T_HUBS)  # Rise still gets the old HUBS form
+                self.assertEqual(struct.unpack("<I", p[:4])[0], 1)
+                self.assertEqual(struct.unpack("<Q", p[4:12])[0], rise2)
+                self.assertEqual(len(p), 4 + 8 + P.NETINFO_SIZE)
+            finally:
+                await conn.close()
+            self.assertEqual(await list_hubs(self.server), [])  # MHGU never sees Rise hubs
+        finally:
+            await host.close()
+
     async def test_join_tcp_and_udp(self):
         host, _ = await host_hub(self.server, session=9)
         player = await connect(self.server.addr[1])

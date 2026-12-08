@@ -75,6 +75,45 @@ func TestMHXXListAndJoin(t *testing.T) {
 	}
 }
 
+// MH Rise hosts under 0x5201/0x5202, searches both, and expects the old HUBS form. Its hubs stay
+// in their own groups, apart from MHGU's and MHXX's.
+func TestMHRiseList(t *testing.T) {
+	s := start(t, nil)
+	r2 := dial(t, s)
+	send(t, r2, tHost, header(protoRise2, 3), testInfo(1))
+	rise2 := binary.LittleEndian.Uint64(expect(t, r2, tHosted))
+	r1 := dial(t, s)
+	send(t, r1, tHost, header(protoRise1, 3), testInfo(2))
+	rise1 := binary.LittleEndian.Uint64(expect(t, r1, tHosted))
+
+	for _, tc := range []struct {
+		proto uint16
+		id    uint64
+	}{{protoRise2, rise2}, {protoRise1, rise1}} {
+		c := dial(t, s)
+		send(t, c, tList, header(tc.proto, 3))
+		p := expect(t, c, tHubs)
+		if n := binary.LittleEndian.Uint32(p); n != 1 {
+			t.Fatalf("Rise %#x sees %d hub(s), want 1", tc.proto, n)
+		}
+		if id := binary.LittleEndian.Uint64(p[4:]); id != tc.id {
+			t.Fatalf("Rise %#x listed hub %d, want %d", tc.proto, id, tc.id)
+		}
+		if want := 4 + 8 + netInfoSize; len(p) != want {
+			t.Fatalf("Rise %#x answer is %d bytes, want %d (the old HUBS form)", tc.proto, len(p), want)
+		}
+	}
+
+	if hubs := list(t, s, 4, 3); len(hubs) != 0 {
+		t.Fatalf("MHGU sees Rise hubs: %v", hubs)
+	}
+	c := dial(t, s)
+	send(t, c, tList, header2(protoMHXX, 3))
+	if n := binary.LittleEndian.Uint32(expect(t, c, tHubs)); n != 0 {
+		t.Fatalf("MHXX sees %d Rise hub(s)", n)
+	}
+}
+
 // An unknown lobby protocol is refused with errVersion, not read as MHGU's.
 func TestUnknownLobbyProtocol(t *testing.T) {
 	s := start(t, nil)
