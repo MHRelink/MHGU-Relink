@@ -28,7 +28,9 @@ the request header:
 | MHXX 1.5.1 | 2 (40-byte header, 16-byte port id) | 0x5802 | HUBS (the old form) |
 
 Hubs of the two games are kept in separate link-protocol groups, so neither
-appears in the other's list.
+appears in the other's list. The MHXX protocol details were checked against
+[SDK1175/MHXXRecomp](https://github.com/SDK1175/MHXXRecomp) (MIT); no code from
+it is used here — see [`NOTICE.md`](NOTICE.md).
 
 ## License
 

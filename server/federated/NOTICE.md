@@ -42,3 +42,17 @@ GPL-3.0-only 分发；原始代码仍可从其作者处按 MIT 获得。
 
 2026-12-08 之前获得的副本与 MHGU Recomp 其余代码一样是 MIT。本目录之外的代码
 （runtime、android、tools 等）仍为 MIT，见 [`../../LICENSE`](../../LICENSE)。
+
+## Acknowledgements / 致谢
+
+The MHXX wire protocol used here (lobby protocol 2 with a 16-byte port id, link
+protocol 0x5802, the old HUBS answer) was checked against
+[SDK1175/MHXXRecomp](https://github.com/SDK1175/MHXXRecomp), an MIT-licensed
+fork of MHGU Recomp. No source code from that project is included in this
+directory; the Go, Python and Rust implementations here were written for it.
+If its runtime is merged later, its MIT notice must be kept with it.
+
+这里用到的 MHXX 线协议（大厅协议 2、16 字节 port id、链接协议 0x5802、旧 HUBS 应答）是
+对照 [SDK1175/MHXXRecomp](https://github.com/SDK1175/MHXXRecomp)（MHGU Recomp 的 MIT 分支）
+核对的。本目录没有包含该项目的源码，三套实现是为此独立编写的；如果以后合并它的运行时，
+必须保留其 MIT 声明。
