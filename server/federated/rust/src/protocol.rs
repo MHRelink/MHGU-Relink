@@ -13,8 +13,11 @@ use sha2::{Digest, Sha256};
 
 use crate::identity::{identity_id, Identity};
 
-pub const SERVER_PROTO: u16 = 1;
+pub const SERVER_PROTO: u16 = 1; // MHGU's lobby protocol, header 24
+pub const SERVER_PROTO2: u16 = 2; // MHXX's: a 16-byte port id after the room, header 40
 pub const HEADER_SIZE: usize = 24;
+pub const HEADER_SIZE2: usize = 40;
+pub const PROTO_MHXX: u16 = 0x5802; // MHXX 1.5.1's link protocol, far above MHGU's
 pub const NETINFO_SIZE: usize = 0x480;
 pub const MAX_FRAME: u32 = 4096;
 pub const CODE_LEN: usize = 8;
@@ -175,21 +178,31 @@ pub fn u64b(v: u64) -> [u8; 8] {
 
 #[derive(Debug, Clone, Copy)]
 pub struct Header {
+    pub server_proto: u16,
     pub link_proto: u16,
     pub room: [u8; 16],
+    pub size: usize,
 }
 
 pub fn parse_header(p: &[u8]) -> Result<Header, &'static str> {
     if p.len() < HEADER_SIZE || &p[..4] != b"MHGS" {
         return Err("bad magic");
     }
-    if u16::from_le_bytes([p[4], p[5]]) != SERVER_PROTO {
-        return Err("version");
-    }
+    let server_proto = u16::from_le_bytes([p[4], p[5]]);
+    let size = match server_proto {
+        SERVER_PROTO => HEADER_SIZE,
+        SERVER_PROTO2 => {
+            if p.len() < HEADER_SIZE2 {
+                return Err("short");
+            }
+            HEADER_SIZE2
+        }
+        _ => return Err("version"),
+    };
     let link_proto = u16::from_le_bytes([p[6], p[7]]);
     let mut room = [0u8; 16];
     room.copy_from_slice(&p[8..24]);
-    Ok(Header { link_proto, room })
+    Ok(Header { server_proto, link_proto, room, size })
 }
 
 pub fn room_from_key(key: &str) -> [u8; 16] {

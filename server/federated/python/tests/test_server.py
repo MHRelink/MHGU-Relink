@@ -9,7 +9,7 @@ import unittest
 from mhgu_hub import protocol as P
 from mhgu_hub.server import Server
 
-from tests.helpers import connect, header, host_hub, info, list_hubs, start
+from tests.helpers import connect, header, header2, host_hub, host_hub_xx, info, list_hubs, start
 
 
 class ServerTests(unittest.IsolatedAsyncioTestCase):
@@ -28,6 +28,25 @@ class ServerTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(hubs[0][1], 4)
         finally:
             await host.close()
+
+    async def test_mhxx_list_and_host(self):
+        gu, gu_id = await host_hub(self.server, session=7)
+        xx, xx_id = await host_hub_xx(self.server, session=8)
+        try:
+            conn = await connect(self.server.addr[1])
+            try:
+                await conn.send(P.T_LIST, header2(P.PROTO_MHXX, 0))
+                typ, payload = await conn.read()
+                self.assertEqual(typ, P.T_HUBS)  # XX still gets the old HUBS form
+                self.assertEqual(struct.unpack("<I", payload[:4])[0], 1)
+                self.assertEqual(struct.unpack("<Q", payload[4:12])[0], xx_id)
+                self.assertEqual(len(payload), 4 + 8 + P.NETINFO_SIZE)
+            finally:
+                await conn.close()
+            self.assertEqual([h[0] for h in await list_hubs(self.server)], [gu_id])
+        finally:
+            await gu.close()
+            await xx.close()
 
     async def test_join_tcp_and_udp(self):
         host, _ = await host_hub(self.server, session=9)

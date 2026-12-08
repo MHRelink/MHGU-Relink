@@ -47,6 +47,20 @@ def header(link_proto=4, room=0) -> bytes:
     return b"MHGS" + struct.pack("<HH", P.SERVER_PROTO, link_proto) + bytes([room]) * 16
 
 
+def header2(link_proto=P.PROTO_MHXX, room=0) -> bytes:
+    """MHXX's request header: lobby protocol 2, a 16-byte port id after the room."""
+    return (b"MHGS" + struct.pack("<HH", P.SERVER_PROTO2, link_proto)
+            + bytes([room]) * 16 + b"\x42" * 16)
+
+
+async def host_hub_xx(server, room=0, session=8):
+    conn = await connect(server.addr[1])
+    await conn.send(P.T_HOST, header2(P.PROTO_MHXX, room), info(session))
+    typ, payload = await conn.read()
+    assert typ == P.T_HOSTED, typ
+    return conn, struct.unpack("<Q", payload[:8])[0]
+
+
 def info(session=7, players=1) -> bytes:
     data = bytearray(P.NETINFO_SIZE)
     data[P.NI_NET_TYPE] = 2

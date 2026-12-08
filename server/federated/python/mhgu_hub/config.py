@@ -8,6 +8,8 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass, field
 
+from .protocol import PROTO_MHXX
+
 
 @dataclass
 class Peer:
@@ -27,6 +29,10 @@ class Settings:
     separate_phones: bool = True
 
     def serves(self, proto: int) -> bool:
+        # MHXX's link protocol is far above MHGU's, so the range that keeps other ports out would refuse it.
+        # It is served on its own: the lobby protocol in the request tells the two games apart.
+        if proto == PROTO_MHXX:
+            return True
         return proto >= self.min_proto and (self.max_proto == 0 or proto <= self.max_proto)
 
     def group(self, proto: int) -> int:

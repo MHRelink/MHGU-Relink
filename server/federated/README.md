@@ -16,6 +16,20 @@ Shared documents:
 All implementations keep the game-facing protocol identical to
 [`../original/`](../original/).
 
+## Both games on one port
+
+Every implementation accepts Monster Hunter Generations Ultimate and Monster
+Hunter XX on the same game port, and tells them apart by the lobby protocol in
+the request header:
+
+| Game | Lobby protocol | Link protocol | List answer |
+|---|---|---|---|
+| MHGU 1.4.0 | 1 (24-byte header) | 3 / 4 | HUBS4 (link protocol 4 and later) |
+| MHXX 1.5.1 | 2 (40-byte header, 16-byte port id) | 0x5802 | HUBS (the old form) |
+
+Hubs of the two games are kept in separate link-protocol groups, so neither
+appears in the other's list.
+
 ## License
 
 The whole directory is distributed under the GNU General Public License, version

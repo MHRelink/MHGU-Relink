@@ -13,8 +13,11 @@ import hashlib
 import struct
 from dataclasses import dataclass, field
 
-SERVER_PROTO = 1
+SERVER_PROTO = 1  # MHGU's lobby protocol, header 24
+SERVER_PROTO2 = 2  # MHXX's: a 16-byte port id after the room, header 40
 HEADER_SIZE = 24
+HEADER_SIZE2 = 40
+PROTO_MHXX = 0x5802  # MHXX 1.5.1's link protocol, far above MHGU's
 NETINFO_SIZE = 0x480
 MAX_FRAME = 4096
 
@@ -161,17 +164,25 @@ def send_error(writer, code: int):
 
 @dataclass(frozen=True)
 class Header:
+    server_proto: int
     link_proto: int
     room: bytes
+    size: int
 
 
 def parse_header(payload: bytes) -> Header:
     if len(payload) < HEADER_SIZE or payload[:4] != b"MHGS":
         raise ValueError("bad magic")
     server_proto, link_proto = struct.unpack("<HH", payload[4:8])
-    if server_proto != SERVER_PROTO:
+    if server_proto == SERVER_PROTO:
+        size = HEADER_SIZE
+    elif server_proto == SERVER_PROTO2:
+        size = HEADER_SIZE2
+        if len(payload) < size:
+            raise ValueError("short")
+    else:
         raise ValueError("version")
-    return Header(link_proto, payload[8:24])
+    return Header(server_proto, link_proto, payload[8:24], size)
 
 
 def info_ok(info: bytes) -> bool:

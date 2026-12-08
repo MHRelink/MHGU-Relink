@@ -35,6 +35,16 @@ fn header(proto: u16, room: u8) -> Vec<u8> {
     h
 }
 
+fn header2(link: u16, room: u8) -> Vec<u8> {
+    let mut h = vec![0u8; p::HEADER_SIZE2];
+    h[..4].copy_from_slice(b"MHGS");
+    h[4..6].copy_from_slice(&p::SERVER_PROTO2.to_le_bytes());
+    h[6..8].copy_from_slice(&link.to_le_bytes());
+    for b in &mut h[8..24] { *b = room; }
+    h[24..40].fill(0x42); // the port id the player agreed to share
+    h
+}
+
 fn info(session: u8) -> [u8; p::NETINFO_SIZE] {
     let mut i = [0u8; p::NETINFO_SIZE];
     i[p::NI_NET_TYPE] = 2;
@@ -84,4 +94,40 @@ async fn host_list_join_tcp() {
     assert_eq!(&back, b"down");
 
     tokio::time::sleep(Duration::from_millis(10)).await;
+}
+
+// MHXX sends lobby protocol 2 and link protocol 0x5802, but expects the old HUBS form.
+// Its hubs stay in a group of their own: a GU list never shows them and vice versa.
+#[tokio::test]
+async fn mhxx_old_hubs_form_and_separate_group() {
+    let cfg = Config { addr: "127.0.0.1:0".into(), control: "127.0.0.1:0".into(), identity_file: String::new(), ..Config::default() };
+    let srv = Server::bind(cfg).await.unwrap();
+    let addr = srv.addr();
+
+    let mut gu = TcpStream::connect(addr).await.unwrap();
+    gu.write_all(&frame(p::T_HOST, &[&header(4, 0), &info(7)])).await.unwrap();
+    let (t, hp) = read_frame(&mut gu).await;
+    assert_eq!(t, p::T_HOSTED);
+    let gu_id = u64::from_le_bytes(hp[..8].try_into().unwrap());
+
+    let mut xx = TcpStream::connect(addr).await.unwrap();
+    xx.write_all(&frame(p::T_HOST, &[&header2(p::PROTO_MHXX, 0), &info(8)])).await.unwrap();
+    let (t, xp) = read_frame(&mut xx).await;
+    assert_eq!(t, p::T_HOSTED);
+    let xx_id = u64::from_le_bytes(xp[..8].try_into().unwrap());
+
+    let mut list = TcpStream::connect(addr).await.unwrap();
+    list.write_all(&frame(p::T_LIST, &[&header2(p::PROTO_MHXX, 0)])).await.unwrap();
+    let (t, lp) = read_frame(&mut list).await;
+    assert_eq!(t, p::T_HUBS);
+    assert_eq!(u32::from_le_bytes(lp[..4].try_into().unwrap()), 1);
+    assert_eq!(u64::from_le_bytes(lp[4..12].try_into().unwrap()), xx_id);
+    assert_eq!(lp.len(), 4 + 8 + p::NETINFO_SIZE);
+
+    let mut glist = TcpStream::connect(addr).await.unwrap();
+    glist.write_all(&frame(p::T_LIST, &[&header(4, 0)])).await.unwrap();
+    let (t, gp) = read_frame(&mut glist).await;
+    assert_eq!(t, p::T_HUBS4);
+    assert_eq!(u32::from_le_bytes(gp[..4].try_into().unwrap()), 1);
+    assert_eq!(u64::from_le_bytes(gp[4..12].try_into().unwrap()), gu_id);
 }

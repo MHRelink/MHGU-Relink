@@ -63,10 +63,13 @@ import (
 )
 
 const (
-	serverProto = 1
-	headerSize  = 24
-	netInfoSize = 0x480
-	maxFrame    = 4096
+	serverProto  = 1 // MHGU's lobby protocol, header 24
+	serverProto2 = 2 // MHXX's: a 16-byte port id after the room, header 40
+	headerSize   = 24
+	headerSize2  = 40
+	protoMHXX    = 0x5802 // MHXX 1.5.1's link protocol ('X'<<8 | 2), far above MHGU's
+	netInfoSize  = 0x480
+	maxFrame     = 4096
 
 	// requests (the first frame)
 	tList   = 1 // header -> HUBS
@@ -332,6 +335,11 @@ type Settings struct {
 
 // serves: whether games of this link protocol are served (MinProto up to MaxProto).
 func (st Settings) serves(proto uint16) bool {
+	// MHXX's link protocol is far above MHGU's (0x5802), so the range that keeps other ports out would refuse it.
+	// It is served on its own: the lobby protocol in the request tells the two games apart (handle).
+	if proto == protoMHXX {
+		return true
+	}
 	return proto >= st.MinProto && (st.MaxProto == 0 || proto <= st.MaxProto)
 }
 
@@ -728,7 +736,16 @@ func (s *Server) handle(c *net.TCPConn) {
 	if len(p) < headerSize || !bytes.Equal(p[:4], []byte("MHGS")) {
 		return
 	}
-	if binary.LittleEndian.Uint16(p[4:]) != serverProto {
+	lobby := binary.LittleEndian.Uint16(p[4:])
+	hs := headerSize
+	switch lobby {
+	case serverProto:
+	case serverProto2: // MHXX: the game's port id follows the room (the game asked the player first)
+		hs = headerSize2
+		if len(p) < hs {
+			return
+		}
+	default:
 		sendError(c, errVersion)
 		return
 	}
@@ -747,15 +764,17 @@ func (s *Server) handle(c *net.TCPConn) {
 		sendError(c, errVersion)
 		return
 	}
-	body := p[headerSize:]
-	v4 := proto >= protoSessions
+	body := p[hs:]
+	// Session codes, HUBS4, FIND and PRESENCE are MHGU's (lobby protocol 1, link protocol 4 and later). MHXX
+	// sends lobby protocol 2 and link protocol 0x5802, but its list is still the old HUBS form.
+	v4 := lobby == serverProto && proto >= protoSessions
 	switch t {
 	case tList:
 		if !s.allowRequest(ip) {
 			sendError(c, errBusy)
 			return
 		}
-		s.list(c, proto, room)
+		s.list(c, proto, room, v4)
 	case tHost: // (NetworkInfo [, code[8] (protocol 4: zeros, or none, for no code)], and whatever a newer game adds)
 		var code []byte
 		if v4 && len(body) >= netInfoSize+codeLen && !zeros(body[netInfoSize:netInfoSize+codeLen]) {
@@ -846,18 +865,18 @@ func entryOf(h *hub) listEntry {
 
 // The answer to a list (or find): HUBS for a game before protocol 4, HUBS4 (with each hub's link protocol and code)
 // for one of 4 and later.
-func writeHubs(c net.Conn, proto uint16, es []listEntry) {
+func writeHubs(c net.Conn, session bool, es []listEntry) {
 	out := u32(uint32(len(es)))
 	for i := range es {
 		out = append(out, u64(es[i].id)...)
-		if proto >= protoSessions {
+		if session {
 			out = binary.LittleEndian.AppendUint16(out, es[i].proto)
 			out = append(out, es[i].code[:]...)
 		}
 		out = append(out, es[i].info[:]...)
 	}
 	t := byte(tHubs)
-	if proto >= protoSessions {
+	if session {
 		t = tHubs4
 	}
 	writeFrame(c, frame(t, out))
@@ -900,7 +919,7 @@ func pick(es []listEntry, max int) []listEntry {
 // The hubs a player with this key and version sees (up to ListMax, picked and sorted by pick), then the Hunter
 // Search networks (up to ListSearchMax, the same way). They come last: the game puts LAN hubs before the server's,
 // and an older game keeps fewer, so what doesn't fit is theirs.
-func (s *Server) list(c *net.TCPConn, proto uint16, room [16]byte) {
+func (s *Server) list(c *net.TCPConn, proto uint16, room [16]byte, session bool) {
 	var hubs, searches []listEntry
 	sep := s.separate.Load()
 	room = meet(room, sep)
@@ -930,7 +949,7 @@ func (s *Server) list(c *net.TCPConn, proto uint16, room [16]byte) {
 			}
 		}
 	}
-	writeHubs(c, proto, append(pick(hubs, s.cfg.ListMax), pick(searches, s.cfg.ListSearchMax)...))
+	writeHubs(c, session, append(pick(hubs, s.cfg.ListMax), pick(searches, s.cfg.ListSearchMax)...))
 }
 
 // FIND (protocol 4): the hub holding a session code, whatever its room - the code is the invitation.
@@ -950,7 +969,7 @@ func (s *Server) find(c *net.TCPConn, proto uint16, code []byte) {
 			es = append(es, listEntry{id: h.alias, info: h.info, created: h.created, proto: h.proto, code: h.code})
 		}
 	}
-	writeHubs(c, proto, es)
+	writeHubs(c, true, es)
 }
 
 // sameHub: two listings of one network (its session id and BSSID).

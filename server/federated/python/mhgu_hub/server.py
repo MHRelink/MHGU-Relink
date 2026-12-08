@@ -333,13 +333,15 @@ class Server:
                     self.vlog("hub refused (protocol %s, %s)", header.link_proto, P.room_name(room))
                 await P.send_error(writer, P.ERR_VERSION)
                 return
-            body = payload[P.HEADER_SIZE :]
-            v4 = header.link_proto >= P.PROTO_SESSIONS
+            body = payload[header.size :]
+            # Session codes, HUBS4, FIND and PRESENCE are MHGU's (lobby protocol 1, link protocol 4 and later).
+            # MHXX sends lobby protocol 2 and link protocol 0x5802, but its list is still the old HUBS form.
+            v4 = header.server_proto == P.SERVER_PROTO and header.link_proto >= P.PROTO_SESSIONS
             if typ == P.T_LIST:
                 if not self.allow_request(ip):
                     await P.send_error(writer, P.ERR_BUSY)
                     return
-                await self.list(conn, header.link_proto, room)
+                await self.list(conn, header.link_proto, room, v4)
             elif typ == P.T_HOST:
                 code = b""
                 if v4 and len(body) >= P.NETINFO_SIZE + P.CODE_LEN:
@@ -441,18 +443,17 @@ class Server:
         entries.sort(key=lambda e: (e.rank, -e.info[P.NI_NODE_COUNT], -e.created))
         return entries
 
-    def write_hubs(self, writer, link_proto: int, entries: list[ListEntry]):
+    def write_hubs(self, writer, session: bool, entries: list[ListEntry]):
         out = bytearray(P.u32(len(entries)))
-        v4 = link_proto >= P.PROTO_SESSIONS
         for e in entries:
             out += P.u64(e.id)
-            if v4:
+            if session:
                 out += struct.pack("<H", e.link_proto)
                 out += e.code
             out += e.info
-        return P.write_frame(writer, P.frame(P.T_HUBS4 if v4 else P.T_HUBS, bytes(out)))
+        return P.write_frame(writer, P.frame(P.T_HUBS4 if session else P.T_HUBS, bytes(out)))
 
-    async def list(self, conn: ClientConn, link_proto: int, room: bytes):
+    async def list(self, conn: ClientConn, link_proto: int, room: bytes, session: bool):
         group = self.settings.group(link_proto)
         hubs: list[ListEntry] = []
         searches: list[ListEntry] = []
@@ -468,7 +469,7 @@ class Server:
             for e in self.fed.list_entries(room, link_proto, local):
                 (searches if P.hunt_search(e.info) else hubs).append(e)
         entries = self.pick(hubs, self.cfg.list_max) + self.pick(searches, self.cfg.list_search_max)
-        await self.write_hubs(conn.writer, link_proto, entries)
+        await self.write_hubs(conn.writer, session, entries)
 
     async def find(self, conn: ClientConn, link_proto: int, code: bytes):
         group = self.settings.group(link_proto)
@@ -480,7 +481,7 @@ class Server:
             remote = await self.fed.find(code)
             if remote:
                 entries.append(ListEntry(remote.alias, remote.info, remote.created, remote.link_proto, remote.code))
-        await self.write_hubs(conn.writer, link_proto, entries)
+        await self.write_hubs(conn.writer, True, entries)
 
     # ---- HOST -----------------------------------------------------------
 

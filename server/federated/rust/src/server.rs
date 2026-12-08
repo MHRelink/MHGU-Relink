@@ -702,10 +702,12 @@ impl Server {
             Err("version") => { send_error(&mut stream, p::ERR_VERSION).await?; return Ok(()); }
             Err(_) => return Ok(()),
         };
-        let body = &payload[p::HEADER_SIZE..];
-        let v4 = header.link_proto >= 4;
+        let body = &payload[header.size..];
+        // Session codes, HUBS4, FIND and PRESENCE are MHGU's (lobby protocol 1, link protocol 4 and later).
+        // MHXX sends lobby protocol 2 and link protocol 0x5802, but its list is still the old HUBS form.
+        let v4 = header.server_proto == p::SERVER_PROTO && header.link_proto >= 4;
         match typ {
-            p::T_LIST => self.list(&mut stream, header.link_proto, header.room).await,
+            p::T_LIST => self.list(&mut stream, header.link_proto, header.room, v4).await,
             p::T_HOST => self.host(stream, header.link_proto, header.room, body).await,
             p::T_ATTACH => {
                 if body.len() < 8 { return Ok(()); }
@@ -1047,12 +1049,13 @@ impl Server {
 
     fn group(&self, proto: u16) -> u16 { proto } // link pool is added with settings
 
-    async fn list(&self, stream: &mut TcpStream, link_proto: u16, room: [u8; 16]) -> std::io::Result<()> {
+    async fn list(&self, stream: &mut TcpStream, link_proto: u16, room: [u8; 16], session: bool) -> std::io::Result<()> {
         self.refresh(room).await;
+        let group = self.group(link_proto);
         let hubs = self.hubs.read().await;
         let mut entries = Vec::new();
         for h in hubs.values() {
-            if h.room == room {
+            if h.room == room && self.group(h.link_proto) == group {
                 entries.push((h.id, h.info, h.link_proto, h.code));
             }
         }
@@ -1064,10 +1067,10 @@ impl Server {
         }
         entries.sort_by_key(|e| e.0);
         entries.truncate(self.cfg.list_max);
-        write_hubs(stream, link_proto, &entries).await
+        write_hubs(stream, session, &entries).await
     }
 
-    async fn find(&self, stream: &mut TcpStream, link_proto: u16, code: [u8; p::CODE_LEN]) -> std::io::Result<()> {
+    async fn find(&self, stream: &mut TcpStream, _link_proto: u16, code: [u8; p::CODE_LEN]) -> std::io::Result<()> {
         let id = self.codes.lock().await.get(&code).copied();
         let hubs = self.hubs.read().await;
         let mut entries = Vec::new();
@@ -1104,7 +1107,7 @@ impl Server {
                 if !entries.is_empty() { break; }
             }
         }
-        write_hubs(stream, link_proto, &entries).await
+        write_hubs(stream, true, &entries).await
     }
 
     async fn host(self: Arc<Self>, stream: TcpStream, link_proto: u16, room: [u8; 16], body: &[u8]) -> std::io::Result<()> {
@@ -2166,19 +2169,18 @@ async fn send_error(stream: &mut TcpStream, code: u32) -> std::io::Result<()> {
     write_frame_async(stream, &p::frame(p::T_ERROR, &[&code.to_le_bytes()])).await
 }
 
-async fn write_hubs(stream: &mut TcpStream, link_proto: u16, entries: &[(u64, [u8; p::NETINFO_SIZE], u16, [u8; p::CODE_LEN])]) -> std::io::Result<()> {
-    let v4 = link_proto >= 4;
+async fn write_hubs(stream: &mut TcpStream, session: bool, entries: &[(u64, [u8; p::NETINFO_SIZE], u16, [u8; p::CODE_LEN])]) -> std::io::Result<()> {
     let mut out = Vec::new();
     out.extend_from_slice(&(entries.len() as u32).to_le_bytes());
     for (id, info, proto, code) in entries {
         out.extend_from_slice(&id.to_le_bytes());
-        if v4 {
+        if session {
             out.extend_from_slice(&proto.to_le_bytes());
             out.extend_from_slice(code);
         }
         out.extend_from_slice(info);
     }
-    write_frame_async(stream, &p::frame(if v4 { p::T_HUBS4 } else { p::T_HUBS }, &[&out])).await
+    write_frame_async(stream, &p::frame(if session { p::T_HUBS4 } else { p::T_HUBS }, &[&out])).await
 }
 
 
