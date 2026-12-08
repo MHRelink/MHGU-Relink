@@ -18,10 +18,9 @@ All implementations keep the game-facing protocol identical to
 
 ## License
 
-The servers in this directory are licensed under the GNU General Public License,
-version 3 only (`GPL-3.0-only`), not MIT: see [`LICENSE`](LICENSE) and
-[`NOTICE.md`](NOTICE.md). They were MIT until 2026-12-08; the original server in
-[`../original/`](../original/) and the rest of MHGU Recomp stay MIT. All three
-implementations follow the original Go server, so the MIT notice covers the parts
-of `go/`, `python/` and `rust/` taken from or modelled on it; it is kept in
-[`LICENSE-MIT`](LICENSE-MIT) and repeated in the source headers.
+The whole directory is distributed under the GNU General Public License, version
+3 only (`GPL-3.0-only`), not MIT: see [`LICENSE`](LICENSE) and
+[`NOTICE.md`](NOTICE.md). These servers are based on the original hub server in
+[`../original/`](../original/), Copyright (c) 2026 Rokk, and the MIT notice
+required for that code is kept in [`LICENSE-MIT`](LICENSE-MIT) as attribution.
+The original server and the rest of MHGU Recomp stay MIT.

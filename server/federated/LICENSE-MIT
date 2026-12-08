@@ -1,9 +1,12 @@
-The federated hub servers in this directory were previously distributed under the
-MIT License, together with the rest of MHGU Recomp. The MIT License continues to
-apply to copies obtained before 2026-12-08 and to the portions of go/, python/
-and rust/ taken from or modelled on the original hub server (server/original/).
-This notice and the permission notice
-below must be kept in every copy, as the MIT License requires.
+This is the MIT copyright and permission notice of the original hub server in
+server/original/, Copyright (c) 2026 Rokk, from which the servers in this
+directory derive (the Python and Rust implementations follow the same base
+design). It is kept here because the MIT License requires the notice to
+accompany copies of that code, and it must be kept in every copy.
+
+The federated servers in this directory are distributed under GPL-3.0-only (see
+LICENSE). This notice is attribution for the original code, not an alternative
+license for this directory.
 
 Copyright (c) 2026 Rokk
 

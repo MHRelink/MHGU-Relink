@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-3.0-only
-# Part of a work derived from the MIT-licensed original hub server, Copyright (c) 2026 Rokk; see LICENSE-MIT.
+# Based on the MIT-licensed original hub server, Copyright (c) 2026 Rokk; MIT notice kept in LICENSE-MIT as attribution.
 
 import asyncio
 import socket

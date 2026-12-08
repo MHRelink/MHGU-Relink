@@ -674,11 +674,12 @@ cimgui와 Dear ImGui, AMD의 FidelityFX SDK(FSR 3.1), FSR-Vulkan을 함께 포�
 `THIRD_PARTY_NOTICES`를 참고하세요. 이 라이선스는 게임이나 게임 코드에는 적용되지 않으며,
 빌드로 만들어지는 리컴파일된 게임 코드(`mhgugame.dll` / `mhgugame.so`)에도 적용되지 않습니다.
 
-예외는 `server/federated/`의 연합 허브 서버입니다. 이들은 GNU 일반 공중 사용 허가서
-버전 3(이 버전만, `GPL-3.0-only`)로 배포됩니다. `server/federated/LICENSE`와
-`server/federated/NOTICE.md`를 참고하세요. `server/original/`의 원본 서버와
-MHGU Recomp의 나머지 코드는 계속 MIT이며, 연합 서버들이 파생된 코드의 MIT 고지는
-`server/federated/LICENSE-MIT`에 보존되어 있습니다.
+예외는 `server/federated/`의 연합 허브 서버입니다. 디렉터리 전체가 GNU 일반 공중 사용
+허가서 버전 3(이 버전만, `GPL-3.0-only`)로 배포됩니다. `server/federated/LICENSE`와
+`server/federated/NOTICE.md`를 참고하세요. 서버들은 `server/original/`의 원본 Go 서버를
+기반으로 하며, 그 MIT 고지(Copyright (c) 2026 Rokk)는 MIT 라이선스 요구에 따라
+`server/federated/LICENSE-MIT`에 출처 표시로 보존됩니다. 원본 서버와 MHGU Recomp의 나머지
+코드는 계속 MIT입니다.
 
 ## 법적 고지
 

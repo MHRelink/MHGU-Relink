@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-only
-// Part of a work derived from the MIT-licensed original hub server, Copyright (c) 2026 Rokk; see LICENSE-MIT.
+// Based on the MIT-licensed original hub server, Copyright (c) 2026 Rokk; MIT notice kept in LICENSE-MIT as attribution.
 
 //! Async hub server: the game-facing protocol from `server/original/server.go`.
 //! Federation v3 is layered on top in later modules.
