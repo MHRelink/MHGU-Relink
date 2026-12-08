@@ -709,8 +709,8 @@ the game or its code, including the recompiled game code a build produces (`mhgu
 The federated hub servers under `server/federated/` are the one exception: they are
 released under the GNU General Public License, version 3 only (`GPL-3.0-only`) — see
 `server/federated/LICENSE` and `server/federated/NOTICE.md`. The original hub server in
-`server/original/` and the rest of MHGU Recomp remain MIT; the MIT notice for the code
-the federated Go server derives from is kept in `server/federated/LICENSE-MIT`.
+`server/original/` and the rest of MHGU Recomp remain MIT; the MIT notice for the code the
+federated servers derive from is kept in `server/federated/LICENSE-MIT`.
 
 ## Legal
 

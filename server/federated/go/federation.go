@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-only
+// Part of a work derived from the MIT-licensed original hub server, Copyright (c) 2026 Rokk; see LICENSE-MIT.
 
 // Hub federation (MHGF v3, with v2 available under -federation-min-version 2).
 //

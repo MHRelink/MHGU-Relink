@@ -15,8 +15,8 @@ rest of MHGU Recomp. The MIT License still applies to:
 
 - copies of this directory obtained before 2026-12-08;
 - the original hub server in [`../original/`](../original/), which stays MIT;
-- the portions of `go/` that come from the original server,
-  Copyright (c) 2026 Rokk.
+- the portions of `go/`, `python/` and `rust/` that come from, or are modelled
+  on, the original server, Copyright (c) 2026 Rokk.
 
 The MIT permission notice is reproduced in [`LICENSE-MIT`](LICENSE-MIT) and must
 be kept in all copies, as the MIT License requires. Everything outside this
@@ -35,7 +35,8 @@ directory (runtime, android, tools, ...) remains MIT; see
 
 - 2026-12-08 之前获得的副本；
 - [`../original/`](../original/) 下的原始服务端（继续为 MIT）；
-- `go/` 中源自原始服务端、版权归 Rokk (c) 2026 的部分。
+- `go/`、`python/`、`rust/` 中源自或参照原始服务端、版权归 Rokk (c) 2026 的部分。
+  （三套联邦实现都参照了原版 Go 服务端的协议与结构，因此三者都要保留该声明。）
 
 MIT 许可声明全文保留在 [`LICENSE-MIT`](LICENSE-MIT)，按 MIT 的要求，分发时必须一并保留。
 本目录之外的代码（runtime、android、tools 等）仍为 MIT，见 [`../../LICENSE`](../../LICENSE)。

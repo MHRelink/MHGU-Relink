@@ -759,8 +759,8 @@ produce una compilación (`mhgugame.dll` / `mhgugame.so`).
 La excepción son los servidores federados de `server/federated/`: se publican bajo la
 Licencia Pública General de GNU, versión 3 únicamente (`GPL-3.0-only`); véanse
 `server/federated/LICENSE` y `server/federated/NOTICE.md`. El servidor original de
-`server/original/` y el resto de MHGU Recomp siguen bajo MIT; el aviso MIT del código
-del que deriva el servidor federado en Go se conserva en `server/federated/LICENSE-MIT`.
+`server/original/` y el resto de MHGU Recomp siguen bajo MIT; el aviso MIT del código del que
+derivan los servidores federados se conserva en `server/federated/LICENSE-MIT`.
 
 ## Aviso legal
 
