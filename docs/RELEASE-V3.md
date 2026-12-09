@@ -1,5 +1,34 @@
 # MHGF v3 release notes
 
+## v3.2.0 — five games on one port, load guards
+
+**Protocol version:** MHGF v3  
+**Tag:** `v3.2.0`  
+**Servers:** `server/federated/go`, `server/federated/python`, `server/federated/rust`
+
+- One port serves **MHGU, MHXX, MH Rise, MH3U and MH4U**: lobby protocol 1/2, link protocols
+  3/4, 0x5802, 0x5201/0x5202 and 0x3401/0x3402/0x3501/0x3502; each game and region keeps its
+  own group, so no list mixes them.
+- **Load guards:** per-room singleflight refresh with a 5 s cache, a client search waits at
+  most 250 ms, at most 16 federation queries in flight, and at most 8 peers per extension hop
+  (transitive fallback only, full-mesh direct links are unaffected).
+- **Query id:** `LIST_EXT` / `FIND_EXT` carry an optional 8-byte id with a 10 s seen set, so a
+  full mesh does not fan one query out along several paths. Older peers ignore the field.
+- **Kept connections:** one control connection per peer (60 s idle, TCP_NODELAY), and the server
+  keeps it open between list/find/ext/peer requests instead of closing after one.
+- **Control-port fallback:** a peer whose control port is closed is remembered for 5 minutes and
+  the control dial is capped at 700 ms, so HELLO3 on the game port costs one round trip.
+- **Python and Rust at parity:** async refresh / 5 s cache + singleflight, query id, kept
+  control connections.
+
+Measured between two hosts 29 ms apart: a federated list 145 ms → 31 ms one way and 81 ms →
+41 ms the other (TCP_NODELAY); a third peer still on an older build that closes after one
+request answers 140 ms / 21 ms until it is upgraded.
+
+Tests: full Go suite, Python 36, Rust suite.
+
+---
+
 ## v3.1.0 — Rust operations parity and seed fixes
 
 **Protocol version:** MHGF v3  
