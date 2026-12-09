@@ -508,292 +508,299 @@ func (s *Server) servePeerIdentity(c net.Conn, ip string, p []byte, version int,
 }
 
 func (s *Server) serveRequests(c net.Conn, ip, peerTag string, version int, control bool) {
-	c.SetReadDeadline(time.Now().Add(s.cfg.HandshakeTime))
-	t, p, err := readFrame(c, fedMaxFrame)
-	if err != nil {
-		return
-	}
-	switch t {
-	case tFedPresence:
-		if !s.cfg.FederationPresence || len(p) != 0 {
-			sendError(c, errBadReq)
+	for {
+		c.SetReadDeadline(time.Now().Add(s.cfg.HandshakeTime))
+		t, p, err := readFrame(c, fedMaxFrame)
+		if err != nil {
 			return
 		}
-		s.mu.Lock()
-		s.fed.presenceGen++
-		gen := s.fed.presenceGen
-		s.mu.Unlock()
-		if writeFrame(c, frame(tFedOK)) != nil {
-			return
-		}
-		s.presenceSession(c, gen, false, 0, peerTag, peerTag)
-	case tFedPresenceExt:
-		if !s.cfg.FederationPresence || len(p) < 2 {
-			sendError(c, errBadReq)
-			return
-		}
-		depth := p[0]
-		rl := int(p[1])
-		if len(p) < 2+rl {
-			sendError(c, errBadReq)
-			return
-		}
-		requester := string(p[2 : 2+rl])
-		s.mu.Lock()
-		s.fed.presenceGen++
-		gen := s.fed.presenceGen
-		s.mu.Unlock()
-		if writeFrame(c, frame(tFedOK)) != nil {
-			return
-		}
-		s.presenceSession(c, gen, true, depth, requester, peerTag)
-	case tFedList:
-		if len(p) < 16 {
-			sendError(c, errBadReq)
-			return
-		}
-		if !s.allowRequest(ip) {
-			sendError(c, errBusy)
-			return
-		}
-		var room [16]byte
-		copy(room[:], p[:16])
-		t, payload := hubAnswer(version, s.fedLocalHubs(room))
-		writeFrame(c, frame(t, payload))
-	case tFedListExt:
-		if len(p) < 20 {
-			sendError(c, errBadReq)
-			return
-		}
-		if !s.allowRequest(ip) {
-			sendError(c, errBusy)
-			return
-		}
-		var room [16]byte
-		copy(room[:], p[:16])
-		depth := p[18]
-		n := int(p[19])
-		at := 20
-		var path []string
-		for i := 0; i < n; i++ {
-			if at >= len(p) {
+		switch t {
+		case tFedPresence:
+			if !s.cfg.FederationPresence || len(p) != 0 {
 				sendError(c, errBadReq)
 				return
 			}
-			l := int(p[at])
-			at++
-			if at+l > len(p) {
-				sendError(c, errBadReq)
-				return
-			}
-			path = append(path, string(p[at:at+l]))
-			at += l
-		}
-		var id [8]byte
-		if at+8 <= len(p) {
-			copy(id[:], p[at:at+8])
-		} else {
-			crand.Read(id[:])
-		}
-		t, payload := hubExtAnswer(version, s.listExtHubs(room, depth, path, id))
-		writeFrame(c, frame(t, payload))
-	case tFedJoin:
-		if control {
-			sendError(c, errBadReq)
-			return
-		}
-		tc, ok := c.(*net.TCPConn)
-		if !ok {
-			sendError(c, errBadReq)
-			return
-		}
-		if len(p) < 27 {
-			sendError(c, errBadReq)
-			return
-		}
-		if !s.allowRequest(ip) {
-			sendError(c, errBusy)
-			return
-		}
-		var room [16]byte
-		copy(room[:], p[:16])
-		lp := binary.LittleEndian.Uint16(p[16:])
-		hubID := binary.LittleEndian.Uint64(p[18:])
-		has := p[26] != 0
-		var code []byte
-		if has && len(p) >= 27+codeLen {
-			code = p[27 : 27+codeLen]
-		}
-		s.mu.Lock()
-		_, local := s.hubs[hubID]
-		rh := s.fed.get(hubID)
-		s.mu.Unlock()
-		if local {
-			s.join(tc, lp, room, hubID, code, true, s.peerIndexByTag(peerTag))
-		} else if rh != nil {
-			s.federatedJoin(tc, *rh, room, lp, code, rh.hops, true, s.peerIndexByTag(peerTag))
-		} else {
-			sendError(c, errNotFound)
-		}
-	case tFedJoinExt:
-		if control {
-			sendError(c, errBadReq)
-			return
-		}
-		tc, ok := c.(*net.TCPConn)
-		if !ok {
-			sendError(c, errBadReq)
-			return
-		}
-		if len(p) < 20+8+1+codeLen {
-			sendError(c, errBadReq)
-			return
-		}
-		if !s.allowRequest(ip) {
-			sendError(c, errBusy)
-			return
-		}
-		var room [16]byte
-		copy(room[:], p[:16])
-		lp := binary.LittleEndian.Uint16(p[16:])
-		hops := p[18]
-		olen := int(p[19])
-		at := 20
-		if at+olen+8+1+codeLen > len(p) {
-			sendError(c, errBadReq)
-			return
-		}
-		origin := string(p[at : at+olen])
-		at += olen
-		hubID := binary.LittleEndian.Uint64(p[at:])
-		at += 8
-		has := p[at] != 0
-		at++
-		var code []byte
-		if has {
-			code = p[at : at+codeLen]
-		}
-		if origin == s.identity.ID {
-			s.join(tc, lp, room, hubID, code, true, s.peerIndexByTag(peerTag))
-			return
-		}
-		if hops == 0 || hops > s.cfg.FederationTransitive {
-			sendError(c, errNotFound)
-			return
-		}
-		s.mu.Lock()
-		rh := s.fed.findByOrigin(origin, hubID)
-		s.mu.Unlock()
-		if rh == nil && s.cfg.FederationTransitive > 0 {
-			var qid [8]byte
-			crand.Read(qid[:])
-			s.listExtHubs(room, s.cfg.FederationTransitive, []string{s.identity.ID}, qid)
 			s.mu.Lock()
-			rh = s.fed.findByOrigin(origin, hubID)
+			s.fed.presenceGen++
+			gen := s.fed.presenceGen
 			s.mu.Unlock()
-			if rh == nil && code != nil {
-				var c8 [codeLen]byte
-				copy(c8[:], code)
-				s.findExtHubs(c8, s.cfg.FederationTransitive, []string{s.identity.ID}, qid)
+			if writeFrame(c, frame(tFedOK)) != nil {
+				return
+			}
+			s.presenceSession(c, gen, false, 0, peerTag, peerTag)
+		case tFedPresenceExt:
+			if !s.cfg.FederationPresence || len(p) < 2 {
+				sendError(c, errBadReq)
+				return
+			}
+			depth := p[0]
+			rl := int(p[1])
+			if len(p) < 2+rl {
+				sendError(c, errBadReq)
+				return
+			}
+			requester := string(p[2 : 2+rl])
+			s.mu.Lock()
+			s.fed.presenceGen++
+			gen := s.fed.presenceGen
+			s.mu.Unlock()
+			if writeFrame(c, frame(tFedOK)) != nil {
+				return
+			}
+			s.presenceSession(c, gen, true, depth, requester, peerTag)
+		case tFedList:
+			if len(p) < 16 {
+				sendError(c, errBadReq)
+				return
+			}
+			if !s.allowRequest(ip) {
+				sendError(c, errBusy)
+				return
+			}
+			var room [16]byte
+			copy(room[:], p[:16])
+			t, payload := hubAnswer(version, s.fedLocalHubs(room))
+			writeFrame(c, frame(t, payload))
+		case tFedListExt:
+			if len(p) < 20 {
+				sendError(c, errBadReq)
+				return
+			}
+			if !s.allowRequest(ip) {
+				sendError(c, errBusy)
+				return
+			}
+			var room [16]byte
+			copy(room[:], p[:16])
+			depth := p[18]
+			n := int(p[19])
+			at := 20
+			var path []string
+			for i := 0; i < n; i++ {
+				if at >= len(p) {
+					sendError(c, errBadReq)
+					return
+				}
+				l := int(p[at])
+				at++
+				if at+l > len(p) {
+					sendError(c, errBadReq)
+					return
+				}
+				path = append(path, string(p[at:at+l]))
+				at += l
+			}
+			var id [8]byte
+			if at+8 <= len(p) {
+				copy(id[:], p[at:at+8])
+			} else {
+				crand.Read(id[:])
+			}
+			t, payload := hubExtAnswer(version, s.listExtHubs(room, depth, path, id))
+			writeFrame(c, frame(t, payload))
+		case tFedJoin:
+			if control {
+				sendError(c, errBadReq)
+				return
+			}
+			tc, ok := c.(*net.TCPConn)
+			if !ok {
+				sendError(c, errBadReq)
+				return
+			}
+			if len(p) < 27 {
+				sendError(c, errBadReq)
+				return
+			}
+			if !s.allowRequest(ip) {
+				sendError(c, errBusy)
+				return
+			}
+			var room [16]byte
+			copy(room[:], p[:16])
+			lp := binary.LittleEndian.Uint16(p[16:])
+			hubID := binary.LittleEndian.Uint64(p[18:])
+			has := p[26] != 0
+			var code []byte
+			if has && len(p) >= 27+codeLen {
+				code = p[27 : 27+codeLen]
+			}
+			s.mu.Lock()
+			_, local := s.hubs[hubID]
+			rh := s.fed.get(hubID)
+			s.mu.Unlock()
+			if local {
+				s.join(tc, lp, room, hubID, code, true, s.peerIndexByTag(peerTag))
+			} else if rh != nil {
+				s.federatedJoin(tc, *rh, room, lp, code, rh.hops, true, s.peerIndexByTag(peerTag))
+			} else {
+				sendError(c, errNotFound)
+			}
+			return
+		case tFedJoinExt:
+			if control {
+				sendError(c, errBadReq)
+				return
+			}
+			tc, ok := c.(*net.TCPConn)
+			if !ok {
+				sendError(c, errBadReq)
+				return
+			}
+			if len(p) < 20+8+1+codeLen {
+				sendError(c, errBadReq)
+				return
+			}
+			if !s.allowRequest(ip) {
+				sendError(c, errBusy)
+				return
+			}
+			var room [16]byte
+			copy(room[:], p[:16])
+			lp := binary.LittleEndian.Uint16(p[16:])
+			hops := p[18]
+			olen := int(p[19])
+			at := 20
+			if at+olen+8+1+codeLen > len(p) {
+				sendError(c, errBadReq)
+				return
+			}
+			origin := string(p[at : at+olen])
+			at += olen
+			hubID := binary.LittleEndian.Uint64(p[at:])
+			at += 8
+			has := p[at] != 0
+			at++
+			var code []byte
+			if has {
+				code = p[at : at+codeLen]
+			}
+			if origin == s.identity.ID {
+				s.join(tc, lp, room, hubID, code, true, s.peerIndexByTag(peerTag))
+				return
+			}
+			if hops == 0 || hops > s.cfg.FederationTransitive {
+				sendError(c, errNotFound)
+				return
+			}
+			s.mu.Lock()
+			rh := s.fed.findByOrigin(origin, hubID)
+			s.mu.Unlock()
+			if rh == nil && s.cfg.FederationTransitive > 0 {
+				var qid [8]byte
+				crand.Read(qid[:])
+				s.listExtHubs(room, s.cfg.FederationTransitive, []string{s.identity.ID}, qid)
 				s.mu.Lock()
 				rh = s.fed.findByOrigin(origin, hubID)
 				s.mu.Unlock()
+				if rh == nil && code != nil {
+					var c8 [codeLen]byte
+					copy(c8[:], code)
+					s.findExtHubs(c8, s.cfg.FederationTransitive, []string{s.identity.ID}, qid)
+					s.mu.Lock()
+					rh = s.fed.findByOrigin(origin, hubID)
+					s.mu.Unlock()
+				}
 			}
-		}
-		if rh != nil {
-			s.federatedJoin(tc, *rh, room, lp, code, hops-1, true, s.peerIndexByTag(peerTag))
-		} else {
-			sendError(c, errNotFound)
-		}
-	case tFedFind:
-		if len(p) < codeLen {
-			sendError(c, errBadReq)
+			if rh != nil {
+				s.federatedJoin(tc, *rh, room, lp, code, hops-1, true, s.peerIndexByTag(peerTag))
+			} else {
+				sendError(c, errNotFound)
+			}
 			return
-		}
-		if !s.allowRequest(ip) {
-			sendError(c, errBusy)
-			return
-		}
-		var code [codeLen]byte
-		copy(code[:], p[:codeLen])
-		t, payload := hubAnswer(version, s.fedLocalCode(code))
-		writeFrame(c, frame(t, payload))
-	case tFedPunchAsk, tFedPunchAskExt:
-		if len(p) < 12 {
-			sendError(c, errBadReq)
-			return
-		}
-		pair := binary.LittleEndian.Uint32(p)
-		secret := binary.LittleEndian.Uint64(p[4:])
-		ext := t == tFedPunchAskExt && len(p) >= 14
-		var hops, back uint8
-		if ext {
-			hops, back = p[12], p[13]
-		}
-		s.servePunchAsk(c, peerTag, bridgeKey{pair, secret}, ext, hops, back)
-	case tFedPunchAddr, tFedPunchAddrExt:
-		if len(p) < 26 {
-			sendError(c, errBadReq)
-			return
-		}
-		pair := binary.LittleEndian.Uint32(p)
-		secret := binary.LittleEndian.Uint64(p[4:])
-		addr, dkey, _ := parsePunchAddr(p)
-		ext := t == tFedPunchAddrExt && len(p) >= 28
-		var hops, back uint8
-		if ext {
-			hops, back = p[26], p[27]
-		}
-		s.servePunchAddr(c, peerTag, bridgeKey{pair, secret}, addr, dkey, ext, hops, back)
-	case tFedPeers, tFedPeers3:
-		if len(p) != 0 {
-			sendError(c, errBadReq)
-			return
-		}
-		if version >= fedVersion3 {
-			writeFrame(c, frame(tFedPeers3Sig, s.signedPeerList(peerTag)))
-		} else {
-			writeFrame(c, frame(tFedPeers, encodePeerList(s.peerList(peerTag))))
-		}
-	case tFedFindExt:
-		if len(p) < 10 {
-			sendError(c, errBadReq)
-			return
-		}
-		if !s.allowRequest(ip) {
-			sendError(c, errBusy)
-			return
-		}
-		var code [codeLen]byte
-		copy(code[:], p[:codeLen])
-		depth := p[codeLen]
-		n := int(p[codeLen+1])
-		at := codeLen + 2
-		var path []string
-		for i := 0; i < n; i++ {
-			if at >= len(p) {
+		case tFedFind:
+			if len(p) < codeLen {
 				sendError(c, errBadReq)
 				return
 			}
-			l := int(p[at])
-			at++
-			if at+l > len(p) {
+			if !s.allowRequest(ip) {
+				sendError(c, errBusy)
+				return
+			}
+			var code [codeLen]byte
+			copy(code[:], p[:codeLen])
+			t, payload := hubAnswer(version, s.fedLocalCode(code))
+			writeFrame(c, frame(t, payload))
+		case tFedPunchAsk, tFedPunchAskExt:
+			if len(p) < 12 {
 				sendError(c, errBadReq)
 				return
 			}
-			path = append(path, string(p[at:at+l]))
-			at += l
+			pair := binary.LittleEndian.Uint32(p)
+			secret := binary.LittleEndian.Uint64(p[4:])
+			ext := t == tFedPunchAskExt && len(p) >= 14
+			var hops, back uint8
+			if ext {
+				hops, back = p[12], p[13]
+			}
+			s.servePunchAsk(c, peerTag, bridgeKey{pair, secret}, ext, hops, back)
+			return
+		case tFedPunchAddr, tFedPunchAddrExt:
+			if len(p) < 26 {
+				sendError(c, errBadReq)
+				return
+			}
+			pair := binary.LittleEndian.Uint32(p)
+			secret := binary.LittleEndian.Uint64(p[4:])
+			addr, dkey, _ := parsePunchAddr(p)
+			ext := t == tFedPunchAddrExt && len(p) >= 28
+			var hops, back uint8
+			if ext {
+				hops, back = p[26], p[27]
+			}
+			s.servePunchAddr(c, peerTag, bridgeKey{pair, secret}, addr, dkey, ext, hops, back)
+			return
+		case tFedPeers, tFedPeers3:
+			if len(p) != 0 {
+				sendError(c, errBadReq)
+				return
+			}
+			if version >= fedVersion3 {
+				writeFrame(c, frame(tFedPeers3Sig, s.signedPeerList(peerTag)))
+			} else {
+				writeFrame(c, frame(tFedPeers, encodePeerList(s.peerList(peerTag))))
+			}
+		case tFedFindExt:
+			if len(p) < 10 {
+				sendError(c, errBadReq)
+				return
+			}
+			if !s.allowRequest(ip) {
+				sendError(c, errBusy)
+				return
+			}
+			var code [codeLen]byte
+			copy(code[:], p[:codeLen])
+			depth := p[codeLen]
+			n := int(p[codeLen+1])
+			at := codeLen + 2
+			var path []string
+			for i := 0; i < n; i++ {
+				if at >= len(p) {
+					sendError(c, errBadReq)
+					return
+				}
+				l := int(p[at])
+				at++
+				if at+l > len(p) {
+					sendError(c, errBadReq)
+					return
+				}
+				path = append(path, string(p[at:at+l]))
+				at += l
+			}
+			var id [8]byte
+			if at+8 <= len(p) {
+				copy(id[:], p[at:at+8])
+			} else {
+				crand.Read(id[:])
+			}
+			t, payload := hubExtAnswer(version, s.findExtHubs(code, depth, path, id))
+			writeFrame(c, frame(t, payload))
+		default:
+			sendError(c, errBadReq)
+			return
 		}
-		var id [8]byte
-		if at+8 <= len(p) {
-			copy(id[:], p[at:at+8])
-		} else {
-			crand.Read(id[:])
-		}
-		t, payload := hubExtAnswer(version, s.findExtHubs(code, depth, path, id))
-		writeFrame(c, frame(t, payload))
-	default:
-		sendError(c, errBadReq)
 	}
 }
 
