@@ -42,8 +42,10 @@ const (
 	fedMaxFrame    = 1 << 20
 	fedHubsMax     = 64
 	fedNonce       = 16
-	fedCacheTTL    = 3 * time.Second
+	fedCacheTTL    = 5 * time.Second
 	fedRemoteTTL   = 30 * time.Second
+	fedFanoutMax   = 8  // peers one extension request fans out to (a mesh multiplies otherwise)
+	fedOutMax      = 16 // federation queries in flight at once, per server
 	fedTimeout     = 1500 * time.Millisecond
 	discoveryPort  = 39513
 	discoveryMagic = "MHGFDISC"
@@ -199,13 +201,29 @@ type fedState struct {
 	presenceGen    uint64
 	joins          uint64
 	bytes          atomic.Uint64
+	refreshing     map[[16]byte]bool // a room whose peers are being asked right now
+	out            chan struct{}     // bounds federation queries in flight (fedOutMax)
 }
 
 func newFedState(id *Identity) *fedState {
 	return &fedState{identity: id, remote: map[uint64]*remoteHub{}, byKey: map[hubKey]uint64{},
 		cache: map[fedCacheKey]time.Time{}, candidates: map[string]*candidate{},
-		remotePresence: map[[friendLen]byte]*remotePresence{}}
+		remotePresence: map[[friendLen]byte]*remotePresence{}, refreshing: map[[16]byte]bool{},
+		out: make(chan struct{}, fedOutMax)}
 }
+
+// take / give: one federation query in flight. take fails at once when the server already has fedOutMax
+// of them (a slow or unreachable peer must not make every search open another TLS connection).
+func (fs *fedState) take() bool {
+	select {
+	case fs.out <- struct{}{}:
+		return true
+	default:
+		return false
+	}
+}
+
+func (fs *fedState) give() { <-fs.out }
 
 func (s *Server) peerTag(p *peerState) string {
 	if p.cfg.Key != "" {
@@ -1018,6 +1036,16 @@ func (s *Server) fedLocalCode(code [codeLen]byte) []remoteHub {
 
 func (s *Server) refreshFederation(room [16]byte) {
 	s.mu.Lock()
+	if s.fed.refreshing[room] { // one query per room at a time: a search already asking is enough
+		s.mu.Unlock()
+		return
+	}
+	s.fed.refreshing[room] = true
+	defer func() {
+		s.mu.Lock()
+		delete(s.fed.refreshing, room)
+		s.mu.Unlock()
+	}()
 	now := time.Now()
 	var stale []int
 	for i := range s.fed.peers {
@@ -1053,6 +1081,11 @@ func (s *Server) refreshFederation(room [16]byte) {
 	ch := make(chan result, len(stale))
 	for _, idx := range stale {
 		go func(idx int) {
+			if !s.fed.take() {
+				ch <- result{idx: idx, err: errors.New("federation busy")}
+				return
+			}
+			defer s.fed.give()
 			p, err := s.peerSnapshot(idx)
 			if err != nil {
 				ch <- result{idx: idx, err: err}
@@ -1358,6 +1391,9 @@ func (s *Server) listExtHubs(room [16]byte, depth uint8, path []string) []remote
 	if len(peers) == 0 {
 		return local
 	}
+	if len(peers) > fedFanoutMax { // a full mesh would multiply every query by its peer count
+		peers = peers[:fedFanoutMax]
+	}
 	nextPath := append(append([]string{}, path...), s.identity.ID)
 	type result struct {
 		idx  int
@@ -1380,6 +1416,11 @@ func (s *Server) listExtHubs(room [16]byte, depth uint8, path []string) []remote
 			continue
 		}
 		go func(idx int, p *peerState) {
+			if !s.fed.take() {
+				ch <- result{idx: idx, err: errors.New("federation busy")}
+				return
+			}
+			defer s.fed.give()
 			hubs, err := s.listExt(p, room, depth-1, nextPath, name)
 			ch <- result{idx: idx, hubs: hubs, err: err}
 		}(idx, p)
@@ -1453,6 +1494,9 @@ func (s *Server) findExtHubs(code [codeLen]byte, depth uint8, path []string) []r
 	if len(peers) == 0 {
 		return local
 	}
+	if len(peers) > fedFanoutMax {
+		peers = peers[:fedFanoutMax]
+	}
 	nextPath := append(append([]string{}, path...), s.identity.ID)
 	type result struct {
 		idx  int
@@ -1472,6 +1516,11 @@ func (s *Server) findExtHubs(code [codeLen]byte, depth uint8, path []string) []r
 			continue
 		}
 		go func(idx int, p *peerState) {
+			if !s.fed.take() {
+				ch <- result{idx: idx, err: errors.New("federation busy")}
+				return
+			}
+			defer s.fed.give()
 			hubs, err := s.findExt(p, code, depth-1, nextPath, name)
 			ch <- result{idx: idx, hubs: hubs, err: err}
 		}(idx, p)

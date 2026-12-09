@@ -23,7 +23,9 @@ from .identity import Identity, hex_bytes, identity_id, unhex
 
 log = logging.getLogger("mhgu_hub.fed")
 
-CACHE_TTL = 3.0
+CACHE_TTL = 5.0
+FANOUT_MAX = 8   # peers one extension request fans out to (a mesh multiplies otherwise)
+OUT_MAX = 16     # federation queries in flight at once, per server
 REMOTE_TTL = 30.0
 REQUEST_TIMEOUT = 1.5
 DISCOVERY_PORT = 39513
@@ -179,6 +181,8 @@ class Federation:
         self.bytes = 0
         self._presence_started: set[int] = set()
         self._presence_tasks: list[asyncio.Task] = []
+        self.refreshing: set[bytes] = set()  # rooms whose peers are being asked right now
+        self.out = asyncio.Semaphore(OUT_MAX)  # bounds federation queries in flight
 
     # ---- peers ----------------------------------------------------------
 
@@ -1006,6 +1010,15 @@ class Federation:
     # ---- LIST refresh ---------------------------------------------------
 
     async def refresh(self, room: bytes):
+        if room in self.refreshing:  # one query per room at a time
+            return
+        self.refreshing.add(room)
+        try:
+            await self._refresh(room)
+        finally:
+            self.refreshing.discard(room)
+
+    async def _refresh(self, room: bytes):
         now = time.monotonic()
         stale = [i for i in range(len(self.peers)) if now - self.cache.get((i, room), 0) >= CACHE_TTL]
         if not stale:
@@ -1032,6 +1045,10 @@ class Federation:
         await asyncio.gather(*pending, return_exceptions=True)
 
     async def _list_one(self, idx: int, room: bytes, transitive: int, timeout: float):
+        async with self.out:
+            return await self._list_one_locked(idx, room, transitive, timeout)
+
+    async def _list_one_locked(self, idx: int, room: bytes, transitive: int, timeout: float):
         peer = await self.ensure_peer(idx)
         if peer is None:
             raise ValueError("peer not resolved")
@@ -1094,12 +1111,13 @@ class Federation:
         return None
 
     async def _find_one(self, idx: int, code: bytes, transitive: int, timeout: float):
-        peer = await self.ensure_peer(idx)
-        if peer is None:
-            raise ValueError("peer not resolved")
-        if transitive:
-            return await self.find_ext(peer, code, transitive, [self.identity.id], timeout)
-        return await self.find_peer(peer, code, timeout)
+        async with self.out:
+            peer = await self.ensure_peer(idx)
+            if peer is None:
+                raise ValueError("peer not resolved")
+            if transitive:
+                return await self.find_ext(peer, code, transitive, [self.identity.id], timeout)
+            return await self.find_peer(peer, code, timeout)
 
     # ---- federation requests -------------------------------------------
 
@@ -1330,6 +1348,7 @@ class Federation:
         peers = list(self.peers)
         if not peers:
             return local
+        peers = peers[:FANOUT_MAX]  # a full mesh would multiply every query by its peer count
         next_path = path + [self.identity.id]
         avoid = self._avoid()
         tasks = {}
@@ -1381,10 +1400,11 @@ class Federation:
         return out
 
     async def _list_ext_one(self, idx: int, room: bytes, depth: int, path: list[str]):
-        peer = await self.ensure_peer(idx)
-        if peer is None:
-            raise ValueError("peer not resolved")
-        return await self.list_ext(peer, room, depth, path, self.ext_timeout(depth) + 0.3)
+        async with self.out:
+            peer = await self.ensure_peer(idx)
+            if peer is None:
+                raise ValueError("peer not resolved")
+            return await self.list_ext(peer, room, depth, path, self.ext_timeout(depth) + 0.3)
 
     async def find_ext_hubs(self, code: bytes, depth: int, path: list[str],
                             version: int = 2) -> list[P.RawHub]:
@@ -1396,6 +1416,7 @@ class Federation:
         peers = list(self.peers)
         if not peers:
             return local
+        peers = peers[:FANOUT_MAX]
         next_path = path + [self.identity.id]
         avoid = self._avoid()
         tasks = {}
@@ -1447,10 +1468,11 @@ class Federation:
         return out
 
     async def _find_ext_one(self, idx: int, code: bytes, depth: int, path: list[str]):
-        peer = await self.ensure_peer(idx)
-        if peer is None:
-            raise ValueError("peer not resolved")
-        return await self.find_ext(peer, code, depth, path, self.ext_timeout(depth) + 0.3)
+        async with self.out:
+            peer = await self.ensure_peer(idx)
+            if peer is None:
+                raise ValueError("peer not resolved")
+            return await self.find_ext(peer, code, depth, path, self.ext_timeout(depth) + 0.3)
 
     # ---- presence sync --------------------------------------------------
 
