@@ -14,6 +14,7 @@ import socket
 import struct
 import time
 import urllib.request
+from contextlib import asynccontextmanager
 from dataclasses import dataclass, field, replace
 
 from . import ads
@@ -26,6 +27,7 @@ log = logging.getLogger("mhgu_hub.fed")
 CACHE_TTL = 5.0
 FANOUT_MAX = 8   # peers one extension request fans out to (a mesh multiplies otherwise)
 OUT_MAX = 16     # federation queries in flight at once, per server
+CONTROL_IDLE = 60.0  # an unused control connection is closed, not trusted forever
 REMOTE_TTL = 30.0
 REQUEST_TIMEOUT = 1.5
 DISCOVERY_PORT = 39513
@@ -55,6 +57,9 @@ class PeerState:
     rtt_ms: int = 0
     hubs: int = 0
     last_discover: float = 0.0
+    conn: tuple | None = None  # (reader, writer, version): the kept control connection
+    conn_at: float = 0.0
+    lock: asyncio.Lock = field(default_factory=asyncio.Lock)
 
 
 @dataclass
@@ -336,6 +341,28 @@ class Federation:
                 raise ValueError(f"{peer.name}: no v3 control ({exc}) and no identity for v2") from exc
             self.srv.vlog("federation: %s: v3 control failed (%s); degrading to v2", peer.name, exc)
             return await self._open_plain(peer, timeout, 2)
+
+    @asynccontextmanager
+    async def peer_control(self, peer: PeerState, timeout: float):
+        """The peer's kept control connection (a fresh one on first use or after an I/O error)."""
+        async with peer.lock:
+            if peer.conn and time.monotonic() - peer.conn_at > CONTROL_IDLE:
+                peer.conn[1].close()
+                peer.conn = None
+            if peer.conn is None:
+                peer.conn = await self.open_control(peer, timeout)
+            reader, writer, version = peer.conn
+            try:
+                yield reader, writer, version
+            except RemoteCode:
+                peer.conn_at = time.monotonic()  # the peer answered: the connection is fine
+                raise
+            except BaseException:
+                writer.close()
+                peer.conn = None
+                raise
+            else:
+                peer.conn_at = time.monotonic()
 
     async def open_game(self, peer: PeerState, timeout: float):
         """JOIN stays on the game port with a plaintext v3 identity handshake."""
@@ -1122,8 +1149,7 @@ class Federation:
     # ---- federation requests -------------------------------------------
 
     async def list_peer(self, peer: PeerState, room: bytes, timeout: float = REQUEST_TIMEOUT):
-        reader, writer, version = await self.open_control(peer, timeout)
-        try:
+        async with self.peer_control(peer, timeout) as (reader, writer, version):
             await P.write_frame(writer, P.frame(P.T_FED_LIST, room + struct.pack("<H", 4)))
             typ, payload = await asyncio.wait_for(P.read_frame(reader, P.FED_MAX_FRAME), timeout)
             if typ == P.T_ERROR and len(payload) >= 4:
@@ -1135,12 +1161,9 @@ class Federation:
             if typ != P.T_FED_HUBS:
                 raise ValueError("not a federation hubs answer")
             return P.parse_hubs(payload)
-        finally:
-            writer.close()
 
     async def find_peer(self, peer: PeerState, code: bytes, timeout: float = REQUEST_TIMEOUT):
-        reader, writer, version = await self.open_control(peer, timeout)
-        try:
+        async with self.peer_control(peer, timeout) as (reader, writer, version):
             await P.write_frame(writer, P.frame(P.T_FED_FIND, code))
             typ, payload = await asyncio.wait_for(P.read_frame(reader, P.FED_MAX_FRAME), timeout)
             if typ == P.T_ERROR and len(payload) >= 4:
@@ -1152,13 +1175,10 @@ class Federation:
             if typ != P.T_FED_HUBS:
                 raise ValueError("not a federation hubs answer")
             return P.parse_hubs(payload)
-        finally:
-            writer.close()
 
     async def list_ext(self, peer: PeerState, room: bytes, depth: int, path: list[str], timeout: float):
         timeout = self.ext_timeout(depth) + 0.3
-        reader, writer, version = await self.open_control(peer, timeout)
-        try:
+        async with self.peer_control(peer, timeout) as (reader, writer, version):
             req = bytearray(room + struct.pack("<H", 4) + bytes([depth, min(len(path), 255)]))
             for item in path[:255]:
                 b = item.encode()[:255]
@@ -1169,8 +1189,7 @@ class Federation:
             if typ == P.T_ERROR and len(payload) >= 4:
                 code = struct.unpack("<I", payload[:4])[0]
                 if code in (P.ERR_BAD_REQ, P.ERR_VERSION) and version < 3:
-                    writer.close()
-                    return await self.list_peer(peer, room, timeout)
+                    raise ExtUnsupported()
                 raise RemoteCode(code)
             if version >= 3:
                 if typ != P.T_FED_HUBS_EXT3:
@@ -1185,13 +1204,10 @@ class Federation:
                     h.origin = tag
                     h.hops = 0
             return hubs
-        finally:
-            writer.close()
 
     async def find_ext(self, peer: PeerState, code: bytes, depth: int, path: list[str], timeout: float):
         timeout = self.ext_timeout(depth) + 0.3
-        reader, writer, version = await self.open_control(peer, timeout)
-        try:
+        async with self.peer_control(peer, timeout) as (reader, writer, version):
             req = bytearray(code + bytes([depth, min(len(path), 255)]))
             for item in path[:255]:
                 b = item.encode()[:255]
@@ -1202,8 +1218,7 @@ class Federation:
             if typ == P.T_ERROR and len(payload) >= 4:
                 err = struct.unpack("<I", payload[:4])[0]
                 if err in (P.ERR_BAD_REQ, P.ERR_VERSION) and version < 3:
-                    writer.close()
-                    return await self.find_peer(peer, code, timeout)
+                    raise ExtUnsupported()
                 raise RemoteCode(err)
             if version >= 3:
                 if typ != P.T_FED_HUBS_EXT3:
@@ -1218,8 +1233,6 @@ class Federation:
                     h.origin = tag
                     h.hops = 0
             return hubs
-        finally:
-            writer.close()
 
     async def join_peer(self, peer: PeerState, room: bytes, link_proto: int, hub_id: int,
                         code: bytes | None, timeout: float):
@@ -1404,7 +1417,10 @@ class Federation:
             peer = await self.ensure_peer(idx)
             if peer is None:
                 raise ValueError("peer not resolved")
-            return await self.list_ext(peer, room, depth, path, self.ext_timeout(depth) + 0.3)
+            try:
+                return await self.list_ext(peer, room, depth, path, self.ext_timeout(depth) + 0.3)
+            except ExtUnsupported:
+                return await self.list_peer(peer, room, self.ext_timeout(depth) + 0.3)
 
     async def find_ext_hubs(self, code: bytes, depth: int, path: list[str],
                             version: int = 2) -> list[P.RawHub]:
@@ -1472,7 +1488,10 @@ class Federation:
             peer = await self.ensure_peer(idx)
             if peer is None:
                 raise ValueError("peer not resolved")
-            return await self.find_ext(peer, code, depth, path, self.ext_timeout(depth) + 0.3)
+            try:
+                return await self.find_ext(peer, code, depth, path, self.ext_timeout(depth) + 0.3)
+            except ExtUnsupported:
+                return await self.find_peer(peer, code, self.ext_timeout(depth) + 0.3)
 
     # ---- presence sync --------------------------------------------------
 
@@ -2258,6 +2277,10 @@ class Federation:
         load_state(self.srv.cfg, self)
         for peer in self.srv.cfg.federate[before:]:
             self.add_peer(peer)
+
+
+class ExtUnsupported(Exception):
+    """The peer does not accept extended (transitive) requests: fall back to a direct list."""
 
 
 class RemoteCode(Exception):

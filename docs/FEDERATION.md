@@ -286,7 +286,7 @@ JOIN:  room[16] | u16 link_proto | u64 hub_id | u8 has_code | code[8]
 
 ```text
 LIST_EXT:  room[16] | u16 link_proto | u8 depth | u8 path_len
-           | path_len × (u8 len | server_id)
+           | path_len × (u8 len | server_id) | query_id[8]（可选）
 
 HUBS_EXT3: u32 count | count × HubAd
 
@@ -294,10 +294,14 @@ JOIN_EXT:  room[16] | u16 link_proto | u8 hops | u8 origin_len | origin
            | u64 hub_id | u8 has_code | code[8]
 
 FIND_EXT:  code[8] | u8 depth | u8 path_len | path_len × (u8 len | server_id)
+           | query_id[8]（可选）
 ```
 
 - `depth` 是还允许的额外跳数；中间服务器取 `min(depth, 本服 -federation-transitive)`。
 - `path` 是已访问的服务器 id，用于防环。
+- `query_id` 同一次查询的所有分支共用。节点在 10 秒内见过同一个 id 时只回本地 hub，不再
+  向外扇出，所以全互联网格里同一个查询不会沿不同路径重复扩散。旧实现不带这 8 字节，
+  收到时按随机 id 处理（仍兼容）。
 - 中间服务器按 `(origin, hub_id)` 去重，保留更短路径，并缓存 30 秒，
   使后续 `JOIN_EXT` 能按 origin 找到下一跳。
 - 中间服务器只向自己配置且不在 path 中的 peer 继续查询。

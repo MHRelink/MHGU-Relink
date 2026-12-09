@@ -44,8 +44,12 @@ const (
 	fedNonce       = 16
 	fedCacheTTL    = 5 * time.Second
 	fedRemoteTTL   = 30 * time.Second
-	fedFanoutMax   = 8  // peers one extension request fans out to (a mesh multiplies otherwise)
-	fedOutMax      = 16 // federation queries in flight at once, per server
+	fedFanoutMax   = 8                      // peers one extension request fans out to (a mesh multiplies otherwise)
+	fedOutMax      = 16                     // federation queries in flight at once, per server
+	fedWait        = 250 * time.Millisecond // a search waits at most this long for a refresh
+	fedQueryTTL    = 10 * time.Second       // how long a forwarded query id is remembered
+	fedSeenMax     = 4096                   // ids kept (a flood of queries cannot grow it)
+	fedIdle        = 60 * time.Second       // an unused control connection is closed, not trusted forever
 	fedTimeout     = 1500 * time.Millisecond
 	discoveryPort  = 39513
 	discoveryMagic = "MHGFDISC"
@@ -90,9 +94,10 @@ type Peer struct {
 // peerConn: the control connection kept for one peer, so a search does not pay a TLS handshake
 // per query (a full mesh asks every peer, once per room and cache period).
 type peerConn struct {
-	mu  sync.Mutex
-	c   net.Conn
-	ver int
+	mu   sync.Mutex
+	c    net.Conn
+	ver  int
+	last time.Time
 }
 
 type peerState struct {
@@ -210,15 +215,16 @@ type fedState struct {
 	presenceGen    uint64
 	joins          uint64
 	bytes          atomic.Uint64
-	refreshing     map[[16]byte]bool // a room whose peers are being asked right now
-	out            chan struct{}     // bounds federation queries in flight (fedOutMax)
+	refreshing     map[[16]byte]bool     // a room whose peers are being asked right now
+	out            chan struct{}         // bounds federation queries in flight (fedOutMax)
+	seen           map[[8]byte]time.Time // forwarded query ids: a mesh must not fan out the same one twice
 }
 
 func newFedState(id *Identity) *fedState {
 	return &fedState{identity: id, remote: map[uint64]*remoteHub{}, byKey: map[hubKey]uint64{},
 		cache: map[fedCacheKey]time.Time{}, candidates: map[string]*candidate{},
 		remotePresence: map[[friendLen]byte]*remotePresence{}, refreshing: map[[16]byte]bool{},
-		out: make(chan struct{}, fedOutMax)}
+		out: make(chan struct{}, fedOutMax), seen: map[[8]byte]time.Time{}}
 }
 
 // take / give: one federation query in flight. take fails at once when the server already has fedOutMax
@@ -233,6 +239,27 @@ func (fs *fedState) take() bool {
 }
 
 func (fs *fedState) give() { <-fs.out }
+
+// querySeen records a forwarded query id. true: another path already brought this query here,
+// so answer from the local hubs only instead of fanning out again.
+func (fs *fedState) querySeen(id [8]byte) bool {
+	now := time.Now()
+	if at, ok := fs.seen[id]; ok && now.Sub(at) < fedQueryTTL {
+		return true
+	}
+	if len(fs.seen) >= fedSeenMax {
+		for k, at := range fs.seen {
+			if now.Sub(at) >= fedQueryTTL {
+				delete(fs.seen, k)
+			}
+		}
+		if len(fs.seen) >= fedSeenMax {
+			fs.seen = map[[8]byte]time.Time{}
+		}
+	}
+	fs.seen[id] = now
+	return false
+}
 
 func (s *Server) peerTag(p *peerState) string {
 	if p.cfg.Key != "" {
@@ -559,7 +586,13 @@ func (s *Server) serveRequests(c net.Conn, ip, peerTag string, version int, cont
 			path = append(path, string(p[at:at+l]))
 			at += l
 		}
-		t, payload := hubExtAnswer(version, s.listExtHubs(room, depth, path))
+		var id [8]byte
+		if at+8 <= len(p) {
+			copy(id[:], p[at:at+8])
+		} else {
+			crand.Read(id[:])
+		}
+		t, payload := hubExtAnswer(version, s.listExtHubs(room, depth, path, id))
 		writeFrame(c, frame(t, payload))
 	case tFedJoin:
 		if control {
@@ -649,14 +682,16 @@ func (s *Server) serveRequests(c net.Conn, ip, peerTag string, version int, cont
 		rh := s.fed.findByOrigin(origin, hubID)
 		s.mu.Unlock()
 		if rh == nil && s.cfg.FederationTransitive > 0 {
-			s.listExtHubs(room, s.cfg.FederationTransitive, []string{s.identity.ID})
+			var qid [8]byte
+			crand.Read(qid[:])
+			s.listExtHubs(room, s.cfg.FederationTransitive, []string{s.identity.ID}, qid)
 			s.mu.Lock()
 			rh = s.fed.findByOrigin(origin, hubID)
 			s.mu.Unlock()
 			if rh == nil && code != nil {
 				var c8 [codeLen]byte
 				copy(c8[:], code)
-				s.findExtHubs(c8, s.cfg.FederationTransitive, []string{s.identity.ID})
+				s.findExtHubs(c8, s.cfg.FederationTransitive, []string{s.identity.ID}, qid)
 				s.mu.Lock()
 				rh = s.fed.findByOrigin(origin, hubID)
 				s.mu.Unlock()
@@ -746,7 +781,13 @@ func (s *Server) serveRequests(c net.Conn, ip, peerTag string, version int, cont
 			path = append(path, string(p[at:at+l]))
 			at += l
 		}
-		t, payload := hubExtAnswer(version, s.findExtHubs(code, depth, path))
+		var id [8]byte
+		if at+8 <= len(p) {
+			copy(id[:], p[at:at+8])
+		} else {
+			crand.Read(id[:])
+		}
+		t, payload := hubExtAnswer(version, s.findExtHubs(code, depth, path, id))
 		writeFrame(c, frame(t, payload))
 	default:
 		sendError(c, errBadReq)
@@ -1043,6 +1084,8 @@ func (s *Server) fedLocalCode(code [codeLen]byte) []remoteHub {
 
 // ---- client side: LIST / FIND / JOIN ---------------------------------------
 
+// refreshFederation refreshes a room's peer cache in the background and lets a search wait at
+// most fedWait for it: a slow peer must not hold the game's search, nor make it retry.
 func (s *Server) refreshFederation(room [16]byte) {
 	s.mu.Lock()
 	if s.fed.refreshing[room] { // one query per room at a time: a search already asking is enough
@@ -1050,11 +1093,25 @@ func (s *Server) refreshFederation(room [16]byte) {
 		return
 	}
 	s.fed.refreshing[room] = true
-	defer func() {
-		s.mu.Lock()
-		delete(s.fed.refreshing, room)
-		s.mu.Unlock()
+	s.mu.Unlock()
+	done := make(chan struct{})
+	go func() {
+		defer func() {
+			s.mu.Lock()
+			delete(s.fed.refreshing, room)
+			s.mu.Unlock()
+			close(done)
+		}()
+		s.refreshFederationNow(room)
 	}()
+	select {
+	case <-done:
+	case <-time.After(fedWait):
+	}
+}
+
+func (s *Server) refreshFederationNow(room [16]byte) {
+	s.mu.Lock()
 	now := time.Now()
 	var stale []int
 	for i := range s.fed.peers {
@@ -1074,6 +1131,12 @@ func (s *Server) refreshFederation(room [16]byte) {
 	name := s.cfg.FederationName
 	selfID := s.identity.ID
 	s.mu.Unlock()
+	var qid [8]byte
+	crand.Read(qid[:])
+	var names []string
+	for _, pp := range s.fed.peers {
+		names = append(names, pp.name)
+	}
 
 	timeout := fedTimeout
 	if transitive > 0 {
@@ -1103,7 +1166,7 @@ func (s *Server) refreshFederation(room [16]byte) {
 			start := time.Now()
 			var hubs []remoteHub
 			if transitive > 0 {
-				hubs, err = s.listExt(p, room, transitive, []string{selfID}, name)
+				hubs, err = s.listExt(p, room, transitive, []string{selfID}, name, qid)
 			} else {
 				hubs, err = s.listPeer(p, room, name)
 			}
@@ -1173,6 +1236,8 @@ func (s *Server) federatedFind(code [codeLen]byte) *remoteHub {
 	name := s.cfg.FederationName
 	selfID := s.identity.ID
 	s.mu.Unlock()
+	var qid [8]byte
+	crand.Read(qid[:])
 	type result struct {
 		idx  int
 		hubs []remoteHub
@@ -1188,7 +1253,7 @@ func (s *Server) federatedFind(code [codeLen]byte) *remoteHub {
 			}
 			var hubs []remoteHub
 			if transitive > 0 {
-				hubs, err = s.findExt(p, code, transitive, []string{selfID}, name)
+				hubs, err = s.findExt(p, code, transitive, []string{selfID}, name, qid)
 			} else {
 				hubs, err = s.findPeer(p, code, name)
 			}
@@ -1243,15 +1308,21 @@ func (s *Server) withPeer(p *peerState, timeout time.Duration, fn func(net.Conn,
 	}
 	pc.mu.Lock()
 	defer pc.mu.Unlock()
+	if pc.c != nil && time.Since(pc.last) > fedIdle {
+		pc.c.Close()
+		pc.c = nil
+	}
 	if pc.c != nil {
 		pc.c.SetDeadline(time.Now().Add(timeout))
 		retry, err := fn(pc.c, pc.ver)
 		if err == nil {
 			pc.c.SetDeadline(time.Time{})
+			pc.last = time.Now()
 			return nil
 		}
 		if !retry {
 			pc.c.SetDeadline(time.Time{})
+			pc.last = time.Now()
 			return err
 		}
 		pc.c.Close()
@@ -1265,12 +1336,12 @@ func (s *Server) withPeer(p *peerState, timeout time.Duration, fn func(net.Conn,
 	retry, err := fn(c, ver)
 	if err == nil {
 		c.SetDeadline(time.Time{})
-		pc.c, pc.ver = c, ver
+		pc.c, pc.ver, pc.last = c, ver, time.Now()
 		return nil
 	}
 	if !retry {
 		c.SetDeadline(time.Time{})
-		pc.c, pc.ver = c, ver
+		pc.c, pc.ver, pc.last = c, ver, time.Now()
 		return err
 	}
 	c.Close()
@@ -1317,7 +1388,7 @@ func (s *Server) findPeer(p *peerState, code [codeLen]byte, name string) ([]remo
 	return hubs, err
 }
 
-func (s *Server) listExt(p *peerState, room [16]byte, depth uint8, path []string, name string) ([]remoteHub, error) {
+func (s *Server) listExt(p *peerState, room [16]byte, depth uint8, path []string, name string, id [8]byte) ([]remoteHub, error) {
 	timeout := extTimeout(depth) + 300*time.Millisecond
 	req := append([]byte{}, room[:]...)
 	req = binary.LittleEndian.AppendUint16(req, 4)
@@ -1333,6 +1404,7 @@ func (s *Server) listExt(p *peerState, room [16]byte, depth uint8, path []string
 		req = append(req, byte(len(b)))
 		req = append(req, b...)
 	}
+	req = append(req, id[:]...)
 	var hubs []remoteHub
 	err := s.withPeer(p, timeout, func(c net.Conn, version int) (bool, error) {
 		if err := writeFrame(c, frame(tFedListExt, req)); err != nil {
@@ -1368,7 +1440,7 @@ func (s *Server) listExt(p *peerState, room [16]byte, depth uint8, path []string
 	return hubs, nil
 }
 
-func (s *Server) findExt(p *peerState, code [codeLen]byte, depth uint8, path []string, name string) ([]remoteHub, error) {
+func (s *Server) findExt(p *peerState, code [codeLen]byte, depth uint8, path []string, name string, id [8]byte) ([]remoteHub, error) {
 	timeout := extTimeout(depth) + 300*time.Millisecond
 	req := append([]byte{}, code[:]...)
 	req = append(req, depth, byte(min(len(path), 255)))
@@ -1383,6 +1455,7 @@ func (s *Server) findExt(p *peerState, code [codeLen]byte, depth uint8, path []s
 		req = append(req, byte(len(b)))
 		req = append(req, b...)
 	}
+	req = append(req, id[:]...)
 	var hubs []remoteHub
 	err := s.withPeer(p, timeout, func(c net.Conn, version int) (bool, error) {
 		if err := writeFrame(c, frame(tFedFindExt, req)); err != nil {
@@ -1418,7 +1491,7 @@ func (s *Server) findExt(p *peerState, code [codeLen]byte, depth uint8, path []s
 	return hubs, nil
 }
 
-func (s *Server) listExtHubs(room [16]byte, depth uint8, path []string) []remoteHub {
+func (s *Server) listExtHubs(room [16]byte, depth uint8, path []string, id [8]byte) []remoteHub {
 	local := s.fedLocalHubs(room)
 	maxDepth := s.cfg.FederationTransitive
 	if depth == 0 || maxDepth == 0 {
@@ -1433,6 +1506,10 @@ func (s *Server) listExtHubs(room [16]byte, depth uint8, path []string) []remote
 		depth = maxDepth
 	}
 	s.mu.Lock()
+	if s.fed.querySeen(id) { // another path already brought this query here: local hubs only
+		s.mu.Unlock()
+		return local
+	}
 	peers := make([]peerState, len(s.fed.peers))
 	for i, p0 := range s.fed.peers {
 		peers[i] = *p0
@@ -1456,6 +1533,7 @@ func (s *Server) listExtHubs(room [16]byte, depth uint8, path []string) []remote
 		err  error
 	}
 	ch := make(chan result, len(peers))
+	outstanding := 0
 	for idx := range peers {
 		p := &peers[idx]
 		if p.name == s.identity.ID {
@@ -1470,13 +1548,14 @@ func (s *Server) listExtHubs(room [16]byte, depth uint8, path []string) []remote
 		if skip {
 			continue
 		}
+		outstanding++
 		go func(idx int, p *peerState) {
 			if !s.fed.take() {
 				ch <- result{idx: idx, err: errors.New("federation busy")}
 				return
 			}
 			defer s.fed.give()
-			hubs, err := s.listExt(p, room, depth-1, nextPath, name)
+			hubs, err := s.listExt(p, room, depth-1, nextPath, name, id)
 			ch <- result{idx: idx, hubs: hubs, err: err}
 		}(idx, p)
 	}
@@ -1487,9 +1566,10 @@ func (s *Server) listExtHubs(room [16]byte, depth uint8, path []string) []remote
 	for _, h := range out {
 		seen[hubKey{h.origin, h.id}] = true
 	}
-	for len(out) < fedHubsMax {
+	for len(out) < fedHubsMax && outstanding > 0 {
 		select {
 		case r := <-ch:
+			outstanding--
 			if r.err != nil || len(r.hubs) == 0 {
 				continue
 			}
@@ -1521,7 +1601,7 @@ func (s *Server) listExtHubs(room [16]byte, depth uint8, path []string) []remote
 	return out
 }
 
-func (s *Server) findExtHubs(code [codeLen]byte, depth uint8, path []string) []remoteHub {
+func (s *Server) findExtHubs(code [codeLen]byte, depth uint8, path []string, id [8]byte) []remoteHub {
 	local := s.fedLocalCode(code)
 	maxDepth := s.cfg.FederationTransitive
 	if depth == 0 || maxDepth == 0 {
@@ -1536,6 +1616,10 @@ func (s *Server) findExtHubs(code [codeLen]byte, depth uint8, path []string) []r
 		depth = maxDepth
 	}
 	s.mu.Lock()
+	if s.fed.querySeen(id) { // another path already brought this query here: local hubs only
+		s.mu.Unlock()
+		return local
+	}
 	peers := make([]peerState, len(s.fed.peers))
 	for i, p0 := range s.fed.peers {
 		peers[i] = *p0
@@ -1559,6 +1643,7 @@ func (s *Server) findExtHubs(code [codeLen]byte, depth uint8, path []string) []r
 		err  error
 	}
 	ch := make(chan result, len(peers))
+	outstanding := 0
 	for idx := range peers {
 		p := &peers[idx]
 		skip := false
@@ -1570,13 +1655,14 @@ func (s *Server) findExtHubs(code [codeLen]byte, depth uint8, path []string) []r
 		if skip {
 			continue
 		}
+		outstanding++
 		go func(idx int, p *peerState) {
 			if !s.fed.take() {
 				ch <- result{idx: idx, err: errors.New("federation busy")}
 				return
 			}
 			defer s.fed.give()
-			hubs, err := s.findExt(p, code, depth-1, nextPath, name)
+			hubs, err := s.findExt(p, code, depth-1, nextPath, name, id)
 			ch <- result{idx: idx, hubs: hubs, err: err}
 		}(idx, p)
 	}
@@ -1587,9 +1673,10 @@ func (s *Server) findExtHubs(code [codeLen]byte, depth uint8, path []string) []r
 	for _, h := range out {
 		seen[hubKey{h.origin, h.id}] = true
 	}
-	for len(out) < fedHubsMax {
+	for len(out) < fedHubsMax && outstanding > 0 {
 		select {
 		case r := <-ch:
+			outstanding--
 			if r.err != nil || len(r.hubs) == 0 {
 				continue
 			}

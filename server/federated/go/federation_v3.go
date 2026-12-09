@@ -167,6 +167,10 @@ func (s *Server) dialControl(p *peerState, timeout time.Duration) (net.Conn, err
 	if err != nil {
 		return nil, err
 	}
+	if tc, ok := raw.(*net.TCPConn); ok {
+		tc.SetKeepAlive(true)
+		tc.SetKeepAlivePeriod(30 * time.Second)
+	}
 	c := tls.Client(raw, s.tlsClient)
 	c.SetDeadline(time.Now().Add(timeout))
 	if err := c.Handshake(); err != nil {
