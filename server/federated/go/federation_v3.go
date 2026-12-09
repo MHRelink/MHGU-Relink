@@ -168,6 +168,7 @@ func (s *Server) dialControl(p *peerState, timeout time.Duration) (net.Conn, err
 		return nil, err
 	}
 	if tc, ok := raw.(*net.TCPConn); ok {
+		tc.SetNoDelay(true) // a small TLS record must not wait for a delayed ACK
 		tc.SetKeepAlive(true)
 		tc.SetKeepAlivePeriod(30 * time.Second)
 	}
