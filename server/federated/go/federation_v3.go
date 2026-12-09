@@ -407,8 +407,12 @@ func (s *Server) handshakeV2(c net.Conn, p *peerState, timeout time.Duration) er
 func (s *Server) openFed(p *peerState, timeout time.Duration, control bool) (net.Conn, int, error) {
 	var lastErr error
 	v3 := s.cfg.ControlAddr != "" && s.cfg.FederationMinVersion <= fedVersion3
-	if v3 && control {
-		if c, err := s.dialControl(p, timeout); err == nil {
+	if v3 && control && (p.conn == nil || time.Now().UnixNano() >= p.conn.noControl.Load()) {
+		dial := timeout
+		if dial > controlDial {
+			dial = controlDial // a closed control port must not cost the full query timeout
+		}
+		if c, err := s.dialControl(p, dial); err == nil {
 			c.SetDeadline(time.Now().Add(timeout))
 			if err := s.handshakeV3(c, p, timeout); err == nil {
 				c.SetDeadline(time.Time{})
@@ -420,6 +424,9 @@ func (s *Server) openFed(p *peerState, timeout time.Duration, control bool) (net
 			}
 		} else {
 			lastErr = err
+			if p.conn != nil {
+				p.conn.noControl.Store(time.Now().Add(controlRetry).UnixNano())
+			}
 		}
 	}
 	// The game port accepts HELLO3 even when no control port is reachable.

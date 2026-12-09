@@ -50,6 +50,8 @@ const (
 	fedQueryTTL    = 10 * time.Second       // how long a forwarded query id is remembered
 	fedSeenMax     = 4096                   // ids kept (a flood of queries cannot grow it)
 	fedIdle        = 60 * time.Second       // an unused control connection is closed, not trusted forever
+	controlRetry   = 5 * time.Minute        // a peer whose control port is closed is tried again after this
+	controlDial    = 700 * time.Millisecond // then the game port's HELLO3 takes over quickly
 	fedTimeout     = 1500 * time.Millisecond
 	discoveryPort  = 39513
 	discoveryMagic = "MHGFDISC"
@@ -94,10 +96,11 @@ type Peer struct {
 // peerConn: the control connection kept for one peer, so a search does not pay a TLS handshake
 // per query (a full mesh asks every peer, once per room and cache period).
 type peerConn struct {
-	mu   sync.Mutex
-	c    net.Conn
-	ver  int
-	last time.Time
+	mu        sync.Mutex
+	c         net.Conn
+	ver       int
+	last      time.Time
+	noControl atomic.Int64 // unix nano until which the control port is known to be closed
 }
 
 type peerState struct {
