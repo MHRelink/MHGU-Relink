@@ -28,6 +28,9 @@ CACHE_TTL = 5.0
 FANOUT_MAX = 8   # peers one extension request fans out to (a mesh multiplies otherwise)
 OUT_MAX = 16     # federation queries in flight at once, per server
 CONTROL_IDLE = 60.0  # an unused control connection is closed, not trusted forever
+QUERY_TTL = 10.0     # how long a forwarded query id is remembered
+SEEN_MAX = 4096      # ids kept (a flood of queries cannot grow it)
+REFRESH_WAIT = 0.25  # a search waits at most this long for a refresh
 REMOTE_TTL = 30.0
 REQUEST_TIMEOUT = 1.5
 DISCOVERY_PORT = 39513
@@ -188,6 +191,22 @@ class Federation:
         self._presence_tasks: list[asyncio.Task] = []
         self.refreshing: set[bytes] = set()  # rooms whose peers are being asked right now
         self.out = asyncio.Semaphore(OUT_MAX)  # bounds federation queries in flight
+        self.seen: dict[bytes, float] = {}  # forwarded query ids: a mesh must not fan out the same one twice
+
+    def query_seen(self, qid: bytes) -> bool:
+        """Record a forwarded query id. True: another path already brought it here."""
+        now = time.monotonic()
+        at = self.seen.get(qid)
+        if at is not None and now - at < QUERY_TTL:
+            return True
+        if len(self.seen) >= SEEN_MAX:
+            for k, t0 in list(self.seen.items()):
+                if now - t0 >= QUERY_TTL:
+                    del self.seen[k]
+            if len(self.seen) >= SEEN_MAX:
+                self.seen.clear()
+        self.seen[qid] = now
+        return False
 
     # ---- peers ----------------------------------------------------------
 
@@ -760,7 +779,8 @@ class Federation:
                 return
             path.append(payload[at : at + length].decode("utf-8", "replace"))
             at += length
-        hubs = await self.list_ext_hubs(room, depth, path, version)
+        qid = payload[at : at + 8] if at + 8 <= len(payload) else os.urandom(8)
+        hubs = await self.list_ext_hubs(room, depth, path, qid, version)
         await self._write_hubs_ext(conn.writer, version, hubs)
 
     async def _write_hubs_ext(self, writer, version: int, hubs: list[P.RawHub]):
@@ -821,11 +841,12 @@ class Federation:
             return
         remote = self.find_by_origin(origin, hub_id)
         if remote is None and self.srv.cfg.federation_transitive > 0:
-            await self.list_ext_hubs(room, self.srv.cfg.federation_transitive, [self.identity.id], version)
+            qid = os.urandom(8)
+            await self.list_ext_hubs(room, self.srv.cfg.federation_transitive, [self.identity.id], qid, version)
             remote = self.find_by_origin(origin, hub_id)
             if remote is None and code is not None:
                 await self.find_ext_hubs(code[: P.CODE_LEN], self.srv.cfg.federation_transitive,
-                                         [self.identity.id], version)
+                                         [self.identity.id], qid, version)
                 remote = self.find_by_origin(origin, hub_id)
         if remote:
             await self.federated_join(conn, remote, room, link_proto, code, hops - 1, True, self.peer_index(peer_tag))
@@ -855,7 +876,8 @@ class Federation:
                 return
             path.append(payload[at : at + length].decode("utf-8", "replace"))
             at += length
-        hubs = await self.find_ext_hubs(code, depth, path, version)
+        qid = payload[at : at + 8] if at + 8 <= len(payload) else os.urandom(8)
+        hubs = await self.find_ext_hubs(code, depth, path, qid, version)
         await self._write_hubs_ext(conn.writer, version, hubs)
 
     # ---- local hubs -----------------------------------------------------
@@ -1040,6 +1062,13 @@ class Federation:
         if room in self.refreshing:  # one query per room at a time
             return
         self.refreshing.add(room)
+        task = asyncio.create_task(self._refresh_room(room))
+        try:
+            await asyncio.wait_for(asyncio.shield(task), REFRESH_WAIT)
+        except asyncio.TimeoutError:
+            pass  # the refresh continues in the background; the next search sees its result
+
+    async def _refresh_room(self, room: bytes):
         try:
             await self._refresh(room)
         finally:
@@ -1053,8 +1082,9 @@ class Federation:
         avoid = self._avoid()
         transitive = self.srv.cfg.federation_transitive
         timeout = (self.ext_timeout(transitive) + 0.3) if transitive else (REQUEST_TIMEOUT + 0.15)
+        qid = os.urandom(8)
         tasks = {
-            asyncio.create_task(self._list_one(i, room, transitive, timeout)): i for i in stale
+            asyncio.create_task(self._list_one(i, room, transitive, timeout, qid)): i for i in stale
         }
         done, pending = await asyncio.wait(tasks, timeout=timeout)
         for task in done:
@@ -1071,17 +1101,17 @@ class Federation:
             self.ingest(tasks[task], room, [], 0, "timeout", avoid)
         await asyncio.gather(*pending, return_exceptions=True)
 
-    async def _list_one(self, idx: int, room: bytes, transitive: int, timeout: float):
+    async def _list_one(self, idx: int, room: bytes, transitive: int, timeout: float, qid: bytes):
         async with self.out:
-            return await self._list_one_locked(idx, room, transitive, timeout)
+            return await self._list_one_locked(idx, room, transitive, timeout, qid)
 
-    async def _list_one_locked(self, idx: int, room: bytes, transitive: int, timeout: float):
+    async def _list_one_locked(self, idx: int, room: bytes, transitive: int, timeout: float, qid: bytes):
         peer = await self.ensure_peer(idx)
         if peer is None:
             raise ValueError("peer not resolved")
         start = time.monotonic()
         if transitive:
-            hubs = await self.list_ext(peer, room, transitive, [self.identity.id], timeout)
+            hubs = await self.list_ext(peer, room, transitive, [self.identity.id], timeout, qid)
         else:
             hubs = await self.list_peer(peer, room, timeout)
         return hubs, int((time.monotonic() - start) * 1000)
@@ -1107,8 +1137,9 @@ class Federation:
         avoid = self._avoid()
         transitive = self.srv.cfg.federation_transitive
         timeout = (self.ext_timeout(transitive) + 0.45) if transitive else (REQUEST_TIMEOUT + 0.15)
+        qid = os.urandom(8)
         tasks = {
-            asyncio.create_task(self._find_one(i, code, transitive, timeout)): i for i in range(len(self.peers))
+            asyncio.create_task(self._find_one(i, code, transitive, timeout, qid)): i for i in range(len(self.peers))
         }
         deadline = time.monotonic() + timeout
         try:
@@ -1137,13 +1168,13 @@ class Federation:
             await asyncio.gather(*tasks, return_exceptions=True)
         return None
 
-    async def _find_one(self, idx: int, code: bytes, transitive: int, timeout: float):
+    async def _find_one(self, idx: int, code: bytes, transitive: int, timeout: float, qid: bytes):
         async with self.out:
             peer = await self.ensure_peer(idx)
             if peer is None:
                 raise ValueError("peer not resolved")
             if transitive:
-                return await self.find_ext(peer, code, transitive, [self.identity.id], timeout)
+                return await self.find_ext(peer, code, transitive, [self.identity.id], timeout, qid)
             return await self.find_peer(peer, code, timeout)
 
     # ---- federation requests -------------------------------------------
@@ -1176,7 +1207,7 @@ class Federation:
                 raise ValueError("not a federation hubs answer")
             return P.parse_hubs(payload)
 
-    async def list_ext(self, peer: PeerState, room: bytes, depth: int, path: list[str], timeout: float):
+    async def list_ext(self, peer: PeerState, room: bytes, depth: int, path: list[str], timeout: float, qid: bytes):
         timeout = self.ext_timeout(depth) + 0.3
         async with self.peer_control(peer, timeout) as (reader, writer, version):
             req = bytearray(room + struct.pack("<H", 4) + bytes([depth, min(len(path), 255)]))
@@ -1184,6 +1215,7 @@ class Federation:
                 b = item.encode()[:255]
                 req.append(len(b))
                 req += b
+            req += qid
             await P.write_frame(writer, P.frame(P.T_FED_LIST_EXT, bytes(req)))
             typ, payload = await asyncio.wait_for(P.read_frame(reader, P.FED_MAX_FRAME), timeout)
             if typ == P.T_ERROR and len(payload) >= 4:
@@ -1205,7 +1237,7 @@ class Federation:
                     h.hops = 0
             return hubs
 
-    async def find_ext(self, peer: PeerState, code: bytes, depth: int, path: list[str], timeout: float):
+    async def find_ext(self, peer: PeerState, code: bytes, depth: int, path: list[str], timeout: float, qid: bytes):
         timeout = self.ext_timeout(depth) + 0.3
         async with self.peer_control(peer, timeout) as (reader, writer, version):
             req = bytearray(code + bytes([depth, min(len(path), 255)]))
@@ -1213,6 +1245,7 @@ class Federation:
                 b = item.encode()[:255]
                 req.append(len(b))
                 req += b
+            req += qid
             await P.write_frame(writer, P.frame(P.T_FED_FIND_EXT, bytes(req)))
             typ, payload = await asyncio.wait_for(P.read_frame(reader, P.FED_MAX_FRAME), timeout)
             if typ == P.T_ERROR and len(payload) >= 4:
@@ -1351,7 +1384,7 @@ class Federation:
             return [Federation.raw_from_ad(ad) for ad in signed]
         return raw
 
-    async def list_ext_hubs(self, room: bytes, depth: int, path: list[str],
+    async def list_ext_hubs(self, room: bytes, depth: int, path: list[str], qid: bytes,
                             version: int = 2) -> list[P.RawHub]:
         local = self._local_for(version, self.local_hubs(room), self.local_hub_ads(room))
         maximum = self.srv.cfg.federation_transitive
@@ -1361,6 +1394,8 @@ class Federation:
         peers = list(self.peers)
         if not peers:
             return local
+        if self.query_seen(qid):  # another path already brought this query here
+            return local
         peers = peers[:FANOUT_MAX]  # a full mesh would multiply every query by its peer count
         next_path = path + [self.identity.id]
         avoid = self._avoid()
@@ -1369,7 +1404,7 @@ class Federation:
             tag = self.peer_tag(peer)
             if tag == self.identity.id or tag in path:
                 continue
-            tasks[asyncio.create_task(self._list_ext_one(idx, room, depth - 1, next_path))] = idx
+            tasks[asyncio.create_task(self._list_ext_one(idx, room, depth - 1, next_path, qid))] = idx
         if not tasks:
             return local
         deadline = time.monotonic() + max(0.0, self.ext_timeout(depth) - 0.3)
@@ -1412,17 +1447,17 @@ class Federation:
         await asyncio.gather(*tasks, return_exceptions=True)
         return out
 
-    async def _list_ext_one(self, idx: int, room: bytes, depth: int, path: list[str]):
+    async def _list_ext_one(self, idx: int, room: bytes, depth: int, path: list[str], qid: bytes):
         async with self.out:
             peer = await self.ensure_peer(idx)
             if peer is None:
                 raise ValueError("peer not resolved")
             try:
-                return await self.list_ext(peer, room, depth, path, self.ext_timeout(depth) + 0.3)
+                return await self.list_ext(peer, room, depth, path, self.ext_timeout(depth) + 0.3, qid)
             except ExtUnsupported:
                 return await self.list_peer(peer, room, self.ext_timeout(depth) + 0.3)
 
-    async def find_ext_hubs(self, code: bytes, depth: int, path: list[str],
+    async def find_ext_hubs(self, code: bytes, depth: int, path: list[str], qid: bytes,
                             version: int = 2) -> list[P.RawHub]:
         local = self._local_for(version, self.local_code(code), self.local_code_ads(code))
         maximum = self.srv.cfg.federation_transitive
@@ -1432,6 +1467,8 @@ class Federation:
         peers = list(self.peers)
         if not peers:
             return local
+        if self.query_seen(qid):
+            return local
         peers = peers[:FANOUT_MAX]
         next_path = path + [self.identity.id]
         avoid = self._avoid()
@@ -1440,7 +1477,7 @@ class Federation:
             tag = self.peer_tag(peer)
             if tag in path:
                 continue
-            tasks[asyncio.create_task(self._find_ext_one(idx, code, depth - 1, next_path))] = idx
+            tasks[asyncio.create_task(self._find_ext_one(idx, code, depth - 1, next_path, qid))] = idx
         if not tasks:
             return local
         deadline = time.monotonic() + max(0.0, self.ext_timeout(depth) - 0.3)
@@ -1483,13 +1520,13 @@ class Federation:
         await asyncio.gather(*tasks, return_exceptions=True)
         return out
 
-    async def _find_ext_one(self, idx: int, code: bytes, depth: int, path: list[str]):
+    async def _find_ext_one(self, idx: int, code: bytes, depth: int, path: list[str], qid: bytes):
         async with self.out:
             peer = await self.ensure_peer(idx)
             if peer is None:
                 raise ValueError("peer not resolved")
             try:
-                return await self.find_ext(peer, code, depth, path, self.ext_timeout(depth) + 0.3)
+                return await self.find_ext(peer, code, depth, path, self.ext_timeout(depth) + 0.3, qid)
             except ExtUnsupported:
                 return await self.find_peer(peer, code, self.ext_timeout(depth) + 0.3)
 

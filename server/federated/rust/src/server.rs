@@ -822,16 +822,26 @@ impl Server {
                         let mut room = [0u8; 16];
                         room.copy_from_slice(&payload[..16]);
                         let depth = payload[18];
-                        let path = parse_path(&payload, 19);
-                        let ads = s.list_ext_hubs(room, depth, path).await;
+                        let (path, at) = parse_path(&payload, 19);
+                        let qid: [u8; 8] = if at + 8 <= payload.len() {
+                            payload[at..at + 8].try_into().unwrap()
+                        } else {
+                            rand::random()
+                        };
+                        let ads = s.list_ext_hubs(room, depth, path, qid).await;
                         let _ = write_frame_generic(&mut tls, &p::frame(p::T_FED_HUBS_EXT3, &[&p::encode_hubs3(&ads)])).await;
                     }
                     p::T_FED_FIND_EXT if payload.len() >= 10 => {
                         let mut code = [0u8; p::CODE_LEN];
                         code.copy_from_slice(&payload[..p::CODE_LEN]);
                         let depth = payload[8];
-                        let path = parse_path(&payload, 9);
-                        let ads = s.find_ext_hubs(code, depth, path).await;
+                        let (path, at) = parse_path(&payload, 9);
+                        let qid: [u8; 8] = if at + 8 <= payload.len() {
+                            payload[at..at + 8].try_into().unwrap()
+                        } else {
+                            rand::random()
+                        };
+                        let ads = s.find_ext_hubs(code, depth, path, qid).await;
                         let _ = write_frame_generic(&mut tls, &p::frame(p::T_FED_HUBS_EXT3, &[&p::encode_hubs3(&ads)])).await;
                     }
                     p::T_FED_PEERS3 => {
@@ -907,12 +917,13 @@ impl Server {
         id.and_then(|id| hubs.get(&id).map(|h| vec![HubAd::sign(&self.identity, h.room, h.id, h.link_proto, h.code, h.info, 0)])).unwrap_or_default()
     }
 
-    fn list_ext_hubs(&self, room: [u8; 16], depth: u8, path: Vec<String>) -> Pin<Box<dyn Future<Output = Vec<HubAd>> + Send + '_>> {
+    fn list_ext_hubs(&self, room: [u8; 16], depth: u8, path: Vec<String>, qid: [u8; 8]) -> Pin<Box<dyn Future<Output = Vec<HubAd>> + Send + '_>> {
         Box::pin(async move {
             let mut out = self.local_ads(room).await;
             let max = self.cfg.transitive;
             if depth == 0 || max == 0 || path.iter().any(|x| x == &self.identity.id) { return out; }
             let depth = depth.min(max);
+            if self.fed.read().await.query_seen(qid) { return out; }
             let mut seen: HashSet<(String, u64)> = out.iter().map(|a| (a.origin.clone(), a.hub_id)).collect();
             let mut next_path = path.clone();
             next_path.push(self.identity.id.clone());
@@ -924,7 +935,7 @@ impl Server {
                 }
                 let res = {
                     let fed = self.fed.read().await;
-                    crate::federation::query_hubs_ext(&fed, &self.identity, idx, room, depth - 1, &next_path).await
+                    crate::federation::query_hubs_ext(&fed, &self.identity, idx, room, depth - 1, &next_path, qid).await
                 };
                 let Ok(ads) = res else { continue };
                 for mut ad in ads {
@@ -941,12 +952,13 @@ impl Server {
         })
     }
 
-    fn find_ext_hubs(&self, code: [u8; p::CODE_LEN], depth: u8, path: Vec<String>) -> Pin<Box<dyn Future<Output = Vec<HubAd>> + Send + '_>> {
+    fn find_ext_hubs(&self, code: [u8; p::CODE_LEN], depth: u8, path: Vec<String>, qid: [u8; 8]) -> Pin<Box<dyn Future<Output = Vec<HubAd>> + Send + '_>> {
         Box::pin(async move {
             let mut out = self.local_code_ads(code).await;
             let max = self.cfg.transitive;
             if depth == 0 || max == 0 || path.iter().any(|x| x == &self.identity.id) { return out; }
             let depth = depth.min(max);
+            if self.fed.read().await.query_seen(qid) { return out; }
             let mut seen: HashSet<(String, u64)> = out.iter().map(|a| (a.origin.clone(), a.hub_id)).collect();
             let mut next_path = path.clone();
             next_path.push(self.identity.id.clone());
@@ -958,7 +970,7 @@ impl Server {
                 }
                 let res = {
                     let fed = self.fed.read().await;
-                    crate::federation::query_code_ext(&fed, &self.identity, idx, code, depth - 1, &next_path).await
+                    crate::federation::query_code_ext(&fed, &self.identity, idx, code, depth - 1, &next_path, qid).await
                 };
                 let Ok(ads) = res else { continue };
                 for mut ad in ads {
@@ -986,16 +998,29 @@ impl Server {
     }
 
     async fn refresh(&self, room: [u8; 16]) {
+        const CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(5);
+        {
+            let fed = self.fed.read().await;
+            if let Some(t) = fed.cache.lock().unwrap().get(&room) {
+                if t.elapsed() < CACHE_TTL {
+                    return;
+                }
+            }
+            if !fed.refreshing.lock().unwrap().insert(room) {
+                return; // another search is already asking the peers
+            }
+        }
         let n = self.fed.read().await.peers.len();
         let mut all = Vec::new();
         let depth = self.cfg.transitive;
+        let qid: [u8; 8] = rand::random();
         for idx in 0..n {
             let key = self.peer_key(idx).await;
             let started = Instant::now();
             let res = {
                 let fed = self.fed.read().await;
                 if depth > 0 {
-                    crate::federation::query_hubs_ext(&fed, &self.identity, idx, room, depth, &[self.identity.id.clone()]).await
+                    crate::federation::query_hubs_ext(&fed, &self.identity, idx, room, depth, &[self.identity.id.clone()], qid).await
                 } else {
                     crate::federation::query_hubs(&fed, &self.identity, idx, room).await
                 }
@@ -1045,6 +1070,10 @@ impl Server {
                 });
             }
         }
+        drop(f);
+        let fed = self.fed.read().await;
+        fed.cache.lock().unwrap().insert(room, Instant::now());
+        fed.refreshing.lock().unwrap().remove(&room);
     }
 
     fn group(&self, proto: u16) -> u16 { proto } // link pool is added with settings
@@ -1083,11 +1112,12 @@ impl Server {
         if entries.is_empty() {
             let n = self.fed.read().await.peers.len();
             let depth = self.cfg.transitive;
+            let qid: [u8; 8] = rand::random();
             for idx in 0..n {
                 let res = {
                     let fed = self.fed.read().await;
                     if depth > 0 {
-                        crate::federation::query_code_ext(&fed, &self.identity, idx, code, depth, &[self.identity.id.clone()]).await
+                        crate::federation::query_code_ext(&fed, &self.identity, idx, code, depth, &[self.identity.id.clone()], qid).await
                     } else {
                         crate::federation::query_code(&fed, &self.identity, idx, code).await
                     }
@@ -1230,12 +1260,13 @@ impl Server {
             }
             let mut remote = self.fed.read().await.remote.values().find(|r| r.ad.origin == origin && r.ad.hub_id == hub).cloned();
             if remote.is_none() && self.cfg.transitive > 0 {
-                self.list_ext_hubs(room, self.cfg.transitive, vec![self.identity.id.clone()]).await;
+                let qid: [u8; 8] = rand::random();
+                self.list_ext_hubs(room, self.cfg.transitive, vec![self.identity.id.clone()], qid).await;
                 remote = self.fed.read().await.remote.values().find(|r| r.ad.origin == origin && r.ad.hub_id == hub).cloned();
                 if remote.is_none() && code.is_some() {
                     let mut c8 = [0u8; p::CODE_LEN];
                     c8.copy_from_slice(code.as_ref().unwrap());
-                    self.find_ext_hubs(c8, self.cfg.transitive, vec![self.identity.id.clone()]).await;
+                    self.find_ext_hubs(c8, self.cfg.transitive, vec![self.identity.id.clone()], qid).await;
                     remote = self.fed.read().await.remote.values().find(|r| r.ad.origin == origin && r.ad.hub_id == hub).cloned();
                 }
             }
@@ -2300,8 +2331,8 @@ impl<T: AsyncWrite + Unpin> AsyncWrite for Counted<T> {
     }
 }
 
-fn parse_path(payload: &[u8], mut at: usize) -> Vec<String> {
-    if at >= payload.len() { return Vec::new(); }
+fn parse_path(payload: &[u8], mut at: usize) -> (Vec<String>, usize) {
+    if at >= payload.len() { return (Vec::new(), at); }
     let n = payload[at] as usize; at += 1;
     let mut out = Vec::new();
     for _ in 0..n {
@@ -2311,5 +2342,5 @@ fn parse_path(payload: &[u8], mut at: usize) -> Vec<String> {
         out.push(String::from_utf8_lossy(&payload[at..at + l]).into_owned());
         at += l;
     }
-    out
+    (out, at)
 }

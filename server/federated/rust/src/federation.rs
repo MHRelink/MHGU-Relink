@@ -135,6 +135,8 @@ pub struct RemoteAd {
     pub seen: Instant,
 }
 
+pub type PeerStream = tokio_rustls::client::TlsStream<TcpStream>;
+
 pub struct Fed {
     pub peers: Vec<Peer>,
     pub allow: Vec<String>,
@@ -149,6 +151,10 @@ pub struct Fed {
     pub aliases_rev: HashMap<u64, (String, u64)>,
     pub tls_acceptor: TlsAcceptor,
     pub tls_connector: TlsConnector,
+    pub cache: std::sync::Mutex<HashMap<[u8; 16], std::time::Instant>>,
+    pub refreshing: std::sync::Mutex<std::collections::HashSet<[u8; 16]>>,
+    pub seen: std::sync::Mutex<HashMap<[u8; 8], std::time::Instant>>,
+    pub conns: tokio::sync::Mutex<HashMap<usize, Arc<tokio::sync::Mutex<Option<(PeerStream, Instant)>>>>>,
 }
 
 #[derive(Debug)]
@@ -192,6 +198,27 @@ impl ServerCertVerifier for NoVerify {
 }
 
 impl Fed {
+    /// Record a forwarded query id; true when another path already brought it here.
+    pub fn query_seen(&self, id: [u8; 8]) -> bool {
+        const TTL: std::time::Duration = std::time::Duration::from_secs(10);
+        const MAX: usize = 4096;
+        let now = std::time::Instant::now();
+        let mut seen = self.seen.lock().unwrap();
+        if let Some(at) = seen.get(&id) {
+            if at.elapsed() < TTL {
+                return true;
+            }
+        }
+        if seen.len() >= MAX {
+            seen.retain(|_, at| at.elapsed() < TTL);
+            if seen.len() >= MAX {
+                seen.clear();
+            }
+        }
+        seen.insert(id, now);
+        false
+    }
+
     pub fn set_peer_pub(&self, id: &str, pk: [u8; 32]) {
         self.peer_pubs.lock().unwrap().insert(id.to_string(), pk);
     }
@@ -228,6 +255,10 @@ impl Fed {
             aliases_rev: HashMap::new(),
             tls_acceptor: TlsAcceptor::from(Arc::new(server)),
             tls_connector: TlsConnector::from(Arc::new(client)),
+            cache: std::sync::Mutex::new(HashMap::new()),
+            refreshing: std::sync::Mutex::new(std::collections::HashSet::new()),
+            seen: std::sync::Mutex::new(HashMap::new()),
+            conns: tokio::sync::Mutex::new(HashMap::new()),
         })
     }
 
@@ -449,29 +480,86 @@ pub async fn control_connect(fed: &Fed, identity: &Identity, idx: usize) -> std:
     Ok((tls, pubkey))
 }
 
+const PEER_IDLE: Duration = Duration::from_secs(60);
+
+async fn conn_slot(fed: &Fed, idx: usize) -> Arc<tokio::sync::Mutex<Option<(PeerStream, Instant)>>> {
+    let mut m = fed.conns.lock().await;
+    m.entry(idx).or_insert_with(|| Arc::new(tokio::sync::Mutex::new(None))).clone()
+}
+
 pub async fn query_hubs(fed: &Fed, identity: &Identity, idx: usize, room: [u8; 16]) -> std::io::Result<Vec<HubAd>> {
-    let (mut s, _) = control_connect(fed, identity, idx).await?;
-    let mut req = Vec::new();
-    req.extend_from_slice(&room);
-    req.extend_from_slice(&4u16.to_le_bytes());
-    write_frame(&mut s, &p::frame(p::T_FED_LIST, &[&req])).await?;
-    let (t, payload) = read_frame(&mut s, p::FED_MAX_FRAME).await?;
-    if t != p::T_FED_HUBS3 {
-        return Err(bad("not signed hubs"));
+    let slot = conn_slot(fed, idx).await;
+    let mut g = slot.lock().await;
+    if g.as_ref().map_or(true, |(_, t)| t.elapsed() > PEER_IDLE) {
+        *g = None;
     }
-    Ok(p::parse_hubs3(&payload))
+    if g.is_none() {
+        let (s, _) = control_connect(fed, identity, idx).await?;
+        *g = Some((s, Instant::now()));
+    }
+    let res = {
+        let s = &mut g.as_mut().unwrap().0;
+        let mut req = Vec::new();
+        req.extend_from_slice(&room);
+        req.extend_from_slice(&4u16.to_le_bytes());
+        async {
+            write_frame(s, &p::frame(p::T_FED_LIST, &[&req])).await?;
+            let (t, payload) = read_frame(s, p::FED_MAX_FRAME).await?;
+            if t != p::T_FED_HUBS3 {
+                return Err(bad("not signed hubs"));
+            }
+            Ok(p::parse_hubs3(&payload))
+        }
+        .await
+    };
+    match res {
+        Ok(v) => {
+            g.as_mut().unwrap().1 = Instant::now();
+            Ok(v)
+        }
+        Err(e) => {
+            *g = None;
+            Err(e)
+        }
+    }
 }
 
 
 pub async fn query_code(fed: &Fed, identity: &Identity, idx: usize, code: [u8; p::CODE_LEN]) -> std::io::Result<Vec<HubAd>> {
-    let (mut s, _) = control_connect(fed, identity, idx).await?;
-    write_frame(&mut s, &p::frame(p::T_FED_FIND, &[&code])).await?;
-    let (t, payload) = read_frame(&mut s, p::FED_MAX_FRAME).await?;
-    if t != p::T_FED_HUBS3 { return Err(bad("not signed hubs")); }
-    Ok(p::parse_hubs3(&payload))
+    let slot = conn_slot(fed, idx).await;
+    let mut g = slot.lock().await;
+    if g.as_ref().map_or(true, |(_, t)| t.elapsed() > PEER_IDLE) {
+        *g = None;
+    }
+    if g.is_none() {
+        let (s, _) = control_connect(fed, identity, idx).await?;
+        *g = Some((s, Instant::now()));
+    }
+    let res = {
+        let s = &mut g.as_mut().unwrap().0;
+        async {
+            write_frame(s, &p::frame(p::T_FED_FIND, &[&code])).await?;
+            let (t, payload) = read_frame(s, p::FED_MAX_FRAME).await?;
+            if t != p::T_FED_HUBS3 {
+                return Err(bad("not signed hubs"));
+            }
+            Ok(p::parse_hubs3(&payload))
+        }
+        .await
+    };
+    match res {
+        Ok(v) => {
+            g.as_mut().unwrap().1 = Instant::now();
+            Ok(v)
+        }
+        Err(e) => {
+            *g = None;
+            Err(e)
+        }
+    }
 }
 
-fn ext_req(prefix: &[u8], depth: u8, path: &[String]) -> Vec<u8> {
+fn ext_req(prefix: &[u8], depth: u8, path: &[String], qid: [u8; 8]) -> Vec<u8> {
     let mut req = prefix.to_vec();
     req.push(depth);
     let n = path.len().min(255);
@@ -482,28 +570,81 @@ fn ext_req(prefix: &[u8], depth: u8, path: &[String]) -> Vec<u8> {
         req.push(b.len() as u8);
         req.extend_from_slice(b);
     }
+    req.extend_from_slice(&qid);
     req
 }
 
-pub async fn query_hubs_ext(fed: &Fed, identity: &Identity, idx: usize, room: [u8; 16], depth: u8, path: &[String]) -> std::io::Result<Vec<HubAd>> {
-    let (mut s, _) = control_connect(fed, identity, idx).await?;
+pub async fn query_hubs_ext(fed: &Fed, identity: &Identity, idx: usize, room: [u8; 16], depth: u8, path: &[String], qid: [u8; 8]) -> std::io::Result<Vec<HubAd>> {
+    let slot = conn_slot(fed, idx).await;
+    let mut g = slot.lock().await;
+    if g.as_ref().map_or(true, |(_, t)| t.elapsed() > PEER_IDLE) {
+        *g = None;
+    }
+    if g.is_none() {
+        let (s, _) = control_connect(fed, identity, idx).await?;
+        *g = Some((s, Instant::now()));
+    }
     let mut prefix = Vec::new();
     prefix.extend_from_slice(&room);
     prefix.extend_from_slice(&4u16.to_le_bytes());
-    let req = ext_req(&prefix, depth, path);
-    write_frame(&mut s, &p::frame(p::T_FED_LIST_EXT, &[&req])).await?;
-    let (t, payload) = read_frame(&mut s, p::FED_MAX_FRAME).await?;
-    if t != p::T_FED_HUBS_EXT3 { return Err(bad("not signed ext hubs")); }
-    Ok(p::parse_hubs3(&payload))
+    let req = ext_req(&prefix, depth, path, qid);
+    let res = {
+        let s = &mut g.as_mut().unwrap().0;
+        async {
+            write_frame(s, &p::frame(p::T_FED_LIST_EXT, &[&req])).await?;
+            let (t, payload) = read_frame(s, p::FED_MAX_FRAME).await?;
+            if t != p::T_FED_HUBS_EXT3 {
+                return Err(bad("not signed ext hubs"));
+            }
+            Ok(p::parse_hubs3(&payload))
+        }
+        .await
+    };
+    match res {
+        Ok(v) => {
+            g.as_mut().unwrap().1 = Instant::now();
+            Ok(v)
+        }
+        Err(e) => {
+            *g = None;
+            Err(e)
+        }
+    }
 }
 
-pub async fn query_code_ext(fed: &Fed, identity: &Identity, idx: usize, code: [u8; p::CODE_LEN], depth: u8, path: &[String]) -> std::io::Result<Vec<HubAd>> {
-    let (mut s, _) = control_connect(fed, identity, idx).await?;
-    let req = ext_req(&code, depth, path);
-    write_frame(&mut s, &p::frame(p::T_FED_FIND_EXT, &[&req])).await?;
-    let (t, payload) = read_frame(&mut s, p::FED_MAX_FRAME).await?;
-    if t != p::T_FED_HUBS_EXT3 { return Err(bad("not signed ext hubs")); }
-    Ok(p::parse_hubs3(&payload))
+pub async fn query_code_ext(fed: &Fed, identity: &Identity, idx: usize, code: [u8; p::CODE_LEN], depth: u8, path: &[String], qid: [u8; 8]) -> std::io::Result<Vec<HubAd>> {
+    let slot = conn_slot(fed, idx).await;
+    let mut g = slot.lock().await;
+    if g.as_ref().map_or(true, |(_, t)| t.elapsed() > PEER_IDLE) {
+        *g = None;
+    }
+    if g.is_none() {
+        let (s, _) = control_connect(fed, identity, idx).await?;
+        *g = Some((s, Instant::now()));
+    }
+    let req = ext_req(&code, depth, path, qid);
+    let res = {
+        let s = &mut g.as_mut().unwrap().0;
+        async {
+            write_frame(s, &p::frame(p::T_FED_FIND_EXT, &[&req])).await?;
+            let (t, payload) = read_frame(s, p::FED_MAX_FRAME).await?;
+            if t != p::T_FED_HUBS_EXT3 {
+                return Err(bad("not signed ext hubs"));
+            }
+            Ok(p::parse_hubs3(&payload))
+        }
+        .await
+    };
+    match res {
+        Ok(v) => {
+            g.as_mut().unwrap().1 = Instant::now();
+            Ok(v)
+        }
+        Err(e) => {
+            *g = None;
+            Err(e)
+        }
+    }
 }
 
 pub fn parse_punch_addr(p: &[u8]) -> Option<(std::net::SocketAddr, u64)> {
