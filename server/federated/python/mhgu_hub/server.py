@@ -725,7 +725,7 @@ class Server:
             if idx in other.removed:
                 gone += f
                 continue
-            if idx not in other.friends:
+            if idx not in other.friends or other.state == P.STATE_HIDDEN:  # (appearing offline: as if it weren't online)
                 continue
             out += f + bytes([other.state]) + other.code
             count += 1
@@ -738,7 +738,7 @@ class Server:
             if idx in r.removed:
                 gone += f
                 continue
-            if idx not in r.friends:
+            if idx not in r.friends or r.state == P.STATE_HIDDEN:  # (the same, from a federation peer)
                 continue
             out += f + bytes([r.state]) + r.code
             count += 1

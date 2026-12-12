@@ -32,6 +32,9 @@ pub const FRIEND_LEN: usize = 10;
 pub const FRIEND_MAX: usize = 64;
 pub const FRIEND_NAME_MAX: usize = 32;
 pub const PRESENCE_TTL_SECS: u64 = 90;
+/// Appearing offline (ini FriendStatus Offline): left out of the other players' answers. 3 (Do Not Disturb) and
+/// 0x80 and up (a hub invite) are states the server passes on as they came.
+pub const STATE_HIDDEN: u8 = 4;
 
 pub const T_LIST: u8 = 1;
 pub const T_HOST: u8 = 2;

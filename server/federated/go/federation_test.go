@@ -614,11 +614,18 @@ func TestFederationV3Transitive(t *testing.T) {
 
 func pollPresenceTest(t *testing.T, addr string, secret byte, friends ...[friendLen]byte) byte {
 	t.Helper()
+	return pollPresenceStateTest(t, addr, secret, 0, friends...)[0]
+}
+
+// pollPresenceStateTest: a PRESENCE with any state byte (0 online, 1 hosting, 2 in a hub, 3 Do Not Disturb, 4
+// appearing offline, 0x80 and up an invite), as the answer's payload.
+func pollPresenceStateTest(t *testing.T, addr string, secret, state byte, friends ...[friendLen]byte) []byte {
+	t.Helper()
 	c := dialFed(t, addr)
 	defer c.Close()
 	body := make([]byte, 0, 32+1+codeLen+1+len(friends)*friendLen+1+8+1)
 	body = append(body, bytes.Repeat([]byte{secret}, 32)...)
-	body = append(body, 0)
+	body = append(body, state)
 	body = append(body, make([]byte, codeLen)...)
 	body = append(body, byte(len(friends)))
 	for _, f := range friends {
@@ -635,7 +642,7 @@ func pollPresenceTest(t *testing.T, addr string, secret byte, friends ...[friend
 	if typ != tFriends {
 		t.Fatalf("presence answer type %d", typ)
 	}
-	return p[0]
+	return p
 }
 
 func TestFederationV3Presence(t *testing.T) {

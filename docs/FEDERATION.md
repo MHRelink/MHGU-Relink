@@ -468,6 +468,11 @@ u8 origin_len | origin | u8 hops | u8 flags      // bit 0 = tombstone/离线
   120 秒无数据由对端关闭。
 - 远端记录 90 秒无更新过期；连接断开立即清掉该连接带来的记录。
 - 合并规则：互为好友才显示在线；单向列出成为好友请求；被删除进入移除列表。
+- `state` 是游戏说的状态，服务器只按以下两条处理，其余原样转发：`3` Do Not Disturb（照样显示在线，无 hub code）、
+  `0x80` 及以上为邀请好友进自己开的 hub（低 5 位 salt 左移 + hash，state 低位仍表示 hosting，hub code 随行）。
+  客户端从 0.21.8 起会发 `4`（ini `FriendStatus = Offline`，显示成离线且不带 hub code）：服务器把这类玩家的记录
+  从**别人的应答**里去掉（本服和联邦远端记录都一样），但它自己仍然看得到好友；离开隐身状态后按正常状态重新出现。
+  这与上游 `server/original/server.go` 的 `stateHidden` 一致，Go/Python/Rust 三端都已实现。
 - 扩展流可转发其他服务器记录，`hops+1 <= min(depth, 本服 N)`；断流/自然离线发 tombstone。
 - `-federation-presence=false` 完全关闭。
 
@@ -617,5 +622,5 @@ go run ./examples/peer-probe -peer hub-b.example:39514 -peer-id 'ed25519:<ID>' -
 | MHGF v2 兼容 | — | `-federation-min-version 2` | 同左 | 不提供（v3-only） |
 
 互操作矩阵：Go↔Python、Go↔Rust、Python↔Rust 的 v3 LIST/JOIN、TCP/UDP 直连、
-三方传递直连、presence 和零配置种子传播均已实测。测试套件：Go 37（`go test -race`）、
-Python 33（`unittest`）、Rust 18（`cargo test`）。
+三方传递直连、presence 和零配置种子传播均已实测。测试套件：Go 45（`go test -race`）、
+Python 40（`unittest`）、Rust 23（`cargo test`）。

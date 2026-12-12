@@ -503,6 +503,60 @@ func TestPresence(t *testing.T) {
 }
 
 // A full presence table refuses new players (busy) but keeps answering the ones in it.
+// A player appearing offline (stateHidden) still hears its friends, but isn't told to them; Do Not Disturb (3) and
+// invites (0x80 and up) are passed on as they came.
+func TestPresenceHidden(t *testing.T) {
+	s := start(t, nil)
+	a, b := idOf(1), idOf(2)
+	askPresence(t, s, presenceBody(2, stateHosting, "BBBB2222", a))
+	if got := askPresence(t, s, presenceBody(1, stateHidden, "", b)); len(got) != 1 || got[b] != (friendState{stateHosting, "BBBB2222"}) {
+		t.Fatalf("a hidden player sees %v", got)
+	}
+	if got := askPresence(t, s, presenceBody(2, stateOnline, "", a)); len(got) != 0 {
+		t.Fatalf("a hidden friend told: %v", got)
+	}
+	for _, state := range []byte{3, 0x80 | 2<<5 | 17} {
+		askPresence(t, s, presenceBody(1, state, "", b))
+		if got := askPresence(t, s, presenceBody(2, stateOnline, "", a)); got[a] != (friendState{state, ""}) {
+			t.Fatalf("state %#x told as %v", state, got)
+		}
+	}
+}
+
+// The same over federation: a peer's player appearing offline is left out of the answers here too.
+func TestPresenceHiddenFederated(t *testing.T) {
+	b := startFedTest(t, func(c *Config) { c.ReqRate = 100 })
+	a := startFedTest(t, func(c *Config) { c.ReqRate = 100; c.Federate = []Peer{fedPeer(b, "B")} })
+	allowIdentity(t, b, a.s.identity.ID)
+	secretA, secretB := byte(0x11), byte(0x22)
+	fA := friendID(bytes.Repeat([]byte{secretA}, 32))
+	fB := friendID(bytes.Repeat([]byte{secretB}, 32))
+	p := func(addr string, secret, state byte, f [friendLen]byte) byte {
+		return pollPresenceStateTest(t, addr, secret, state, f)[0]
+	}
+	p(a.addr, secretA, stateOnline, fB)
+	p(b.addr, secretB, stateOnline, fA)
+	deadline := time.Now().Add(8 * time.Second)
+	for p(a.addr, secretA, stateOnline, fB) == 0 {
+		if time.Now().After(deadline) {
+			t.Fatal("A never saw B's player")
+		}
+		time.Sleep(250 * time.Millisecond)
+	}
+	// B's player appears offline: A stops being told
+	p(b.addr, secretB, stateHidden, fA)
+	deadline = time.Now().Add(8 * time.Second)
+	for {
+		if p(a.addr, secretA, stateOnline, fB) == 0 {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("A was still told B's hidden player")
+		}
+		time.Sleep(250 * time.Millisecond)
+	}
+}
+
 func TestPresenceFull(t *testing.T) {
 	s := start(t, func(c *Config) { c.MaxPresence = 2 })
 	askPresence(t, s, presenceBody(1, stateOnline, ""))

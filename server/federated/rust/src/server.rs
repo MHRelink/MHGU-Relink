@@ -1501,7 +1501,7 @@ impl Server {
                 if o.seen.map(|s| now.duration_since(s) > ttl).unwrap_or(true) { continue; }
                 answered.insert(*f);
                 if o.removed.contains(&id) { gone.push(*f); continue; }
-                if !o.friends.contains(&id) { continue; }
+                if !o.friends.contains(&id) || o.state == p::STATE_HIDDEN { continue; } // (appearing offline: as if it weren't online)
                 out.extend_from_slice(f);
                 out.push(o.state);
                 out.extend_from_slice(&o.code);
@@ -1512,7 +1512,7 @@ impl Server {
                 let Some(r) = store.remote.get(f) else { continue };
                 if r.hops > self.cfg.transitive || now.duration_since(r.seen) > ttl { continue; }
                 if r.removed.contains(&id) { gone.push(*f); continue; }
-                if !r.friends.contains(&id) { continue; }
+                if !r.friends.contains(&id) || r.state == p::STATE_HIDDEN { continue; } // (the same, from a federation peer)
                 out.extend_from_slice(f);
                 out.push(r.state);
                 out.extend_from_slice(&r.code);

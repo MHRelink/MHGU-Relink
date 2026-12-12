@@ -2,6 +2,7 @@
 # Based on the MIT-licensed original hub server, Copyright (c) 2026 Rokk; MIT notice kept in LICENSE-MIT as attribution.
 
 import asyncio
+import hashlib
 import socket
 import struct
 import unittest
@@ -10,6 +11,35 @@ from mhgu_hub import protocol as P
 from mhgu_hub.server import Server
 
 from tests.helpers import connect, header, header2, host_hub, host_hub_xx, info, list_hubs, start
+
+
+def friend(secret: int) -> bytes:
+    return hashlib.sha256(P.FRIEND_SALT + bytes([secret]) * 32).digest()[: P.FRIEND_LEN]
+
+
+def presence_body(secret: int, state: int = 0, friends=(), name: bytes = b"hunter") -> bytes:
+    return (bytes([secret]) * 32 + bytes([state]) + P.ZERO_CODE + bytes([len(friends)])
+            + b"".join(friends) + bytes([len(name)]) + name + b"\0")
+
+
+async def ask_presence(server, secret: int, state: int = 0, friends=()) -> dict[bytes, tuple[int, bytes]]:
+    """The answer to a PRESENCE: friend id -> (state, code)."""
+    conn = await connect(server.addr[1])
+    try:
+        await conn.send(P.T_PRESENCE, header(4, 0), presence_body(secret, state, friends))
+        typ, payload = await conn.read()
+        assert typ == P.T_FRIENDS, typ
+        out = {}
+        entry = P.FRIEND_LEN + 1 + P.CODE_LEN
+        for i in range(payload[0]):
+            at = 1 + i * entry
+            out[payload[at : at + P.FRIEND_LEN]] = (
+                payload[at + P.FRIEND_LEN],
+                payload[at + P.FRIEND_LEN + 1 : at + entry],
+            )
+        return out
+    finally:
+        await conn.close()
 
 
 class ServerTests(unittest.IsolatedAsyncioTestCase):
@@ -174,3 +204,34 @@ class ServerTests(unittest.IsolatedAsyncioTestCase):
             await conn.close()
         finally:
             await server.close()
+
+
+class PresenceTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.server: Server = await start(lambda cfg: setattr(cfg, "req_rate", 100))
+
+    async def asyncTearDown(self):
+        await self.server.close()
+
+    async def test_told_only_between_friends_that_list_back(self):
+        a, b, c = friend(1), friend(2), friend(3)
+        self.assertEqual(await ask_presence(self.server, 1, 0, [b, c]), {})
+        got = await ask_presence(self.server, 2, P.STATE_HOSTING, [a])
+        self.assertEqual(got, {a: (P.STATE_ONLINE, P.ZERO_CODE)})
+        await ask_presence(self.server, 3, P.STATE_ONLINE, [b])
+        got = await ask_presence(self.server, 1, P.STATE_IN_HUB, [b, c])
+        self.assertEqual(got, {b: (P.STATE_HOSTING, P.ZERO_CODE)})
+
+    async def test_hidden_player_is_left_out_of_the_answers(self):
+        a, b = friend(1), friend(2)
+        await ask_presence(self.server, 2, P.STATE_HOSTING, [a])
+        seen = await ask_presence(self.server, 1, P.STATE_HIDDEN, [b])
+        self.assertEqual(seen, {b: (P.STATE_HOSTING, P.ZERO_CODE)})
+        self.assertEqual(await ask_presence(self.server, 2, P.STATE_ONLINE, [a]), {})
+
+    async def test_dnd_and_invites_are_passed_on_as_they_came(self):
+        a, b = friend(1), friend(2)
+        for state in (P.STATE_DND, P.STATE_INVITE | 2 << 5 | 17):
+            await ask_presence(self.server, 1, state, [b])
+            got = await ask_presence(self.server, 2, P.STATE_ONLINE, [a])
+            self.assertEqual(got, {a: (state, P.ZERO_CODE)}, hex(state))

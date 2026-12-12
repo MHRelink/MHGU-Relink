@@ -27,10 +27,10 @@ def friend(secret: byte) -> bytes:
     return hashlib.sha256(P.FRIEND_SALT + bytes([secret]) * 32).digest()[: P.FRIEND_LEN]
 
 
-async def poll_presence(server, secret: byte, friends: list[bytes]) -> int:
+async def poll_presence(server, secret: byte, friends: list[bytes], state: int = 0) -> int:
     conn = await connect(server.addr[1])
     try:
-        body = (bytes([secret]) * 32 + b"\0" + P.ZERO_CODE + bytes([len(friends)])
+        body = (bytes([secret]) * 32 + bytes([state]) + P.ZERO_CODE + bytes([len(friends)])
                 + b"".join(friends) + b"\x06hunter" + b"\0")
         await conn.send(P.T_PRESENCE, header(4, 0), body)
         typ, payload = await conn.read()
@@ -265,6 +265,34 @@ class FederationTests(unittest.IsolatedAsyncioTestCase):
                     break
                 if asyncio.get_running_loop().time() > deadline:
                     self.fail("A never saw B's player over v3 presence")
+                await asyncio.sleep(0.25)
+        finally:
+            await a.close()
+            await b.close()
+
+    async def test_v3_hidden_presence_is_not_answered(self):
+        b = await start(lambda cfg: (setattr(cfg, "federation_allow", ["*"]), setattr(cfg, "req_rate", 100)))
+        a = await start(lambda cfg: (
+            setattr(cfg, "federation_allow", ["*"]),
+            setattr(cfg, "req_rate", 100),
+            setattr(cfg, "federate", [peer_to(b, "B")]),
+        ))
+        try:
+            await poll_presence(a, 0x11, [friend(0x22)])
+            await poll_presence(b, 0x22, [friend(0x11)])
+            deadline = asyncio.get_running_loop().time() + 8
+            while await poll_presence(a, 0x11, [friend(0x22)]) != 1:
+                if asyncio.get_running_loop().time() > deadline:
+                    self.fail("A never saw B's player over v3 presence")
+                await asyncio.sleep(0.25)
+            # B appears offline: A stops being told
+            await poll_presence(b, 0x22, [friend(0x11)], state=P.STATE_HIDDEN)
+            deadline = asyncio.get_running_loop().time() + 8
+            while True:
+                if await poll_presence(a, 0x11, [friend(0x22)]) == 0:
+                    break
+                if asyncio.get_running_loop().time() > deadline:
+                    self.fail("A was still told B's hidden player")
                 await asyncio.sleep(0.25)
         finally:
             await a.close()
