@@ -38,6 +38,35 @@
 
 extern "C" const char *plat_utf8_path(const char *path, char *buf, size_t size);  // (runtime/platform.h)
 
+#if defined(__ANDROID__) || defined(MHGU_CLOUD_WINDOWS)
+extern "C" const char *g_save_dir;
+#ifdef __ANDROID__
+#include <jni.h>
+#else
+#include "cloud_panel.h"
+#endif
+static void open_cloud() {
+    const char *folder = std::getenv("MHGU_SAVE_DIR");
+    if (!folder || !*folder) folder = g_save_dir;
+    if (!folder || !*folder) return;
+    std::string save = std::string(folder) + "/save_0/system";
+#ifdef __ANDROID__
+    auto *env = static_cast<JNIEnv *>(SDL_GetAndroidJNIEnv());
+    if (!env || env->PushLocalFrame(8) < 0) return;
+    auto activity = static_cast<jobject>(SDL_GetAndroidActivity());
+    auto type = activity ? env->GetObjectClass(activity) : nullptr;
+    auto open = type ? env->GetMethodID(type, "openCloud", "(Ljava/lang/String;)V") : nullptr;
+    auto path = open ? env->NewStringUTF(save.c_str()) : nullptr;
+    if (path) env->CallVoidMethod(activity, open, path);
+    if (env->ExceptionCheck()) env->ExceptionClear();
+    env->PopLocalFrame(nullptr);
+#else
+    char utf8[4096];
+    cloud_open(plat_utf8_path(save.c_str(), utf8, sizeof utf8));
+#endif
+}
+#endif
+
 namespace {
 enum class View { Main, Keyboard, CloseChanges, Exit, Restart, Reset, Move, Conflicts, KeyCapture, Keybinds, Actions, Changelog, OfflineFriends, PadPick, KeepScreens };
 enum class Command { None, Save };
@@ -2720,6 +2749,9 @@ std::vector<Row> main_rows() {
     Config &c = s.draft;
     switch (s.page) {
     case 0:
+#if defined(__ANDROID__) || defined(MHGU_CLOUD_WINDOWS)
+        action(r, "cloud.open", "MHGU CLOUD", []() { open_cloud(); });
+#endif
         add_choice(
             r, "display.mode", "Window mode", c.display_mode,
             {tr("Windowed"), tr("Fullscreen"), tr("Borderless")}, [](int v) { c.display_mode = v; }, ini("Mode"));
@@ -3902,6 +3934,14 @@ bool settings_panel_wheel(int notches) {
 void settings_panel_before_frame(bool open) {
     if (!open && !request_exit.load())
         return;
+#ifdef MHGU_CLOUD_WINDOWS
+    // ImGui navigates the Cloud panel. Only reserve Cancel for its own back stack.
+    if (cloud_visible()) {
+        ImGui::SetKeyOwner(ImGuiKey_GamepadFaceRight, 0x6d686775, ImGuiInputFlags_LockThisFrame);
+        ImGui::SetKeyOwner(ImGuiKey_Escape, 0x6d686775, ImGuiInputFlags_LockThisFrame);
+        return;
+    }
+#endif
     const ImGuiKey keys[] = {ImGuiKey_GamepadFaceRight,
                              ImGuiKey_GamepadFaceLeft,
                              ImGuiKey_GamepadFaceUp,
@@ -3935,6 +3975,9 @@ void settings_panel(bool *open) {
     screens_tick(*open);
 #endif
     if (!*open) {
+#ifdef MHGU_CLOUD_WINDOWS
+        cloud_hide();
+#endif
         s.editing = false;
         is_dirty = false;
         is_confirming = false;
@@ -3969,6 +4012,13 @@ void settings_panel(bool *open) {
         cheats_rescan();  // (files added, edited or removed since the last time count from now)
         load_cheats();
     }
+#ifdef MHGU_CLOUD_WINDOWS
+    if (cloud_visible()) {
+        cloud_draw(request_back.exchange(false) || pressed(ImGuiKey_GamepadFaceRight) || pressed(ImGuiKey_Escape));
+        s.focus_request = true;
+        return;
+    }
+#endif
     if (request_exit.exchange(false) && s.view != View::Exit)
         push(View::Exit, "dialog.cancel");
     Config before = s.draft;

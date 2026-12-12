@@ -78,5 +78,8 @@
             android:theme="@android:style/Theme.Translucent.NoTitleBar"
             android:excludeFromRecents="true"
             android:exported="false" />
+        <activity android:name="io.github.morerokk.mhgurecomp.CloudActivity"
+            android:exported="false" android:screenOrientation="sensorLandscape"
+            android:configChanges="orientation|screenSize|keyboardHidden|keyboard|uiMode" />
     </application>
 </manifest>

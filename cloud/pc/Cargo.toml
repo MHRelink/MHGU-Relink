@@ -1,0 +1,18 @@
+[package]
+name = "mhgu-cloud"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "JianguoYun WebDAV cloud saves for MHGU Relink: blocking HTTPS, safe ZIP packing, C ABI."
+
+[lib]
+name = "mhgu_cloud"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[dependencies]
+base64 = "0.22"
+crc32fast = "1"
+flate2 = "1"
+httpdate = "1"
+quick-xml = "0.30"
+ureq = { version = "2.12", default-features = false, features = ["tls"] }

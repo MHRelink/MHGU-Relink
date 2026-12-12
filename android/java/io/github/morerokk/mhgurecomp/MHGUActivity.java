@@ -35,6 +35,16 @@ import java.io.OutputStream;
 import org.libsdl.app.SDLActivity;
 
 public class MHGUActivity extends SDLActivity {
+    public void openCloud(String path) {
+        runOnUiThread(() -> {
+            File home = FilesFolder.get(this);
+            if (home == null || isFinishing()) return;
+            File target = new File(path);
+            if (!target.isAbsolute()) target = new File(home, path);
+            startActivity(new Intent(this, CloudActivity.class).putExtra("system", target.getAbsolutePath()));
+        });
+    }
+
     @Override
     protected void onCreate(Bundle saved) {
         syncDrivers();  // (before the runtime opens a driver: the linker only loads from the app's internal folder)
