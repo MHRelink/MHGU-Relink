@@ -52,6 +52,7 @@ graphics API are reimplemented on Windows, Linux and Android, with Vulkan for re
 | **Multiplayer options** | Small monsters are synced between players, monster HP optionally scaled by player count, Village quests playable in Multiplayer Hubs, Urgent and Deviant Quest credit for everyone |
 | **Quality of life** | Fast-forward unskippable cutscenes with A, an in-game PC settings menu (F1 or `Plus`+`Minus`), Discord Rich Presence |
 | **Lag compensation** | Networking fixes and improved netcode, similar to newer-gen Monster Hunter games. |
+| **Custom drivers (Android)** | The settings' Android tab runs the game on a Vulkan driver you supply (a Mesa Turnip build, say): `drivers/` folder, `.zip` import, system driver when none is chosen. Details: [docs/CUSTOM-DRIVERS.md](docs/CUSTOM-DRIVERS.md) |
 | **Mods** | Almost all mods that work on emulators also work here. Natively supports Forge plugins ([Mods](#mods)), too! |
 | **Cheat codes** | Almost all emulator cheat codes work here, too. See ([Cheats](#cheats)). |
 
@@ -218,6 +219,10 @@ The settings menu has an **Android** tab (the last one) for what the device's fi
   around the mod), or the patch files (`.pchtxt`, `.ips`) aren't in an `exefs` folder, it says so and offers to fix it
   while importing (the files are only moved, never changed). A zip with none of those folders is flagged as not
   looking like a mod, and you can still import it. Close and reopen the app to load the mod.
+- **Vulkan driver:** runs the game on this device's own Vulkan driver (the default) or on one you supply, such as a
+  Mesa Turnip build for Adreno GPUs. **Import driver (.zip)** unpacks a driver zip into `drivers/<name>/` in the app's
+  folder; pick it from the list and the app restarts on it. A driver that can't be opened is logged and the game starts
+  on the system driver. Details: [docs/CUSTOM-DRIVERS.md](docs/CUSTOM-DRIVERS.md).
 
 The FPS counter has a **Battery indicator** next to it (Graphics & Audio): off, in the FPS counter's box, or in a box of
 its own.
@@ -365,7 +370,7 @@ Choose the "Local Wireless" multiplayer options, as this port pretends to be a l
 
 These need a hub server that knows them (the default one does). In the F1 menu, Friends page:
 
-- **Session code**: every hub you host gets a code like `ABCD-EFGH`. Share it, and others enter it in **Join by code**: the hub then comes first in Join Hub, with or without your matchmaking key. Confirm on the row copies the code.
+- **Session code**: every hub you host gets a code like `ABCD-EFGH`. Share it, and others enter it in **Join by code**: the game joins the hub right away, with or without your matchmaking key (from a quest, once they're back in a town). If that fails, the hub comes first in Join Hub for 10 minutes. Confirm on the row copies the code.
 - **Friends**: in a hub, the other hunters are listed there: Confirm on one sends them a **friend request**, which they accept or reject on the same page (a notice tells them). You can also give your **friend code** (`ABCD-EFGH-JKMN-PQRS`) to anyone and add theirs with **Add a friend**. Once you've both added each other, you see whether they're online or in a hub, Confirm on a friend in a hub joins it the way a code does, and the game itself counts them as friends: a hub's passcode for "everyone but friends" lets them in. Notices can tell you when a friend opens a hub (**Friend hub notices**) or comes online (**Friend online notices**); both are off by default.
 - **Friend requests** (On by default): a request you reject stays rejected until you restart the game, unless you add that player yourself. Turn it off to get no requests at all; your friend code is then not shared in hubs either, and you can still add others by code.
 - **Remove friends**: a friend you remove is kept in a removed list (in `friends.txt`), so their requests don't come back until you add them again yourself, and their game drops you from its list too (with an up-to-date hub server).

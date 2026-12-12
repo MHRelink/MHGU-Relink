@@ -1,3 +1,5 @@
+<p align="center"><b>English</b> · <a href="FAQ.es.md">Español</a> · <a href="FAQ.zh-CN.md">简体中文</a> · <a href="FAQ.ko.md">한국어</a></p>
+
 # Frequently Asked Questions
 
 ## How do I transfer my savegames from an emulator?
@@ -38,6 +40,25 @@ Yes. There is [emulator crossplay](https://github.com/morerokk/MHGURecomp#crossp
 Have an MHGURecomp player host the right kind of server, and join it from the emulator. This will require the host to setup port-forwarding, or use a Virtual LAN like Radmin or tailscale.
 
 You should avoid playing on public emulator servers without permission from the person hosting said server.
+
+### How to setup Ryujinx to play with MHGURecomp players
+
+Ryujinx and Ryubing have made this irritatingly difficult, since you cannot configure an LDN server in the UI, you have to set it in the config.json file.
+
+**The MHGURecomp player should ideally host, and follow these steps:**
+
+- Obtain your public IP (such as from whatismyip.com)
+- Make sure the default port (30456) is forwarded to your PC, both TCP and UDP
+- Give this IP address and port to your friends
+- Enable `RyuServe` in the Network settings (F1 menu)
+- Host a hub ingame
+
+**The Ryujinx players have to follow these steps:**
+
+- Open `%Appdata%\Ryujinx\Config.json`
+- Find the `"ldn_server": ""` entry
+- Change it to `"ldn_server": "xxx.xxx.xxx.xxx:30456"`
+- Search Hubs ingame, you should be able to find the recomp player's hub and join it
 
 ## Can I play with friends who are playing on gu-native?
 

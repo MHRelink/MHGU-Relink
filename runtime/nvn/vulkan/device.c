@@ -25,6 +25,11 @@
 #include "fsr.h"
 #include "hdr.h"
 #include "vk.h"
+#include "vk_driver.h"
+#ifdef __ANDROID__
+#include <android/native_window.h>
+#include <vulkan/vulkan_android.h>
+#endif
 #ifdef MHGU_DUAL_SCREEN
 #include "bottom_hud.h"
 #include "second_display.h"
@@ -86,12 +91,21 @@ static void disable_overwolf_layers(void) {
 
 static void create_instance(void) {
     disable_overwolf_layers();
-    Uint32 n_sdl = 0;
-    const char *const *sdl_ext = SDL_Vulkan_GetInstanceExtensions(&n_sdl);
-    if (!sdl_ext) FATAL("SDL_Vulkan_GetInstanceExtensions: %s (is the window a Vulkan window?)\n", SDL_GetError());
+#ifdef VK_NO_PROTOTYPES
+    vk_globals_resolve();
+#endif
     const char *ext[16];
     uint32_t n_ext = 0;
-    for (Uint32 i = 0; i < n_sdl && n_ext < 13; i++) ext[n_ext++] = sdl_ext[i];
+    if (vk_driver_custom()) {  // (SDL's Vulkan is the system loader's; a chosen driver has to be asked itself)
+        uint32_t n = 0;
+        const char *const *own = vk_driver_instance_extensions(&n);
+        for (uint32_t i = 0; i < n && n_ext < 13; i++) ext[n_ext++] = own[i];
+    } else {
+        Uint32 n_sdl = 0;
+        const char *const *sdl_ext = SDL_Vulkan_GetInstanceExtensions(&n_sdl);
+        if (!sdl_ext) FATAL("SDL_Vulkan_GetInstanceExtensions: %s (is the window a Vulkan window?)\n", SDL_GetError());
+        for (Uint32 i = 0; i < n_sdl && n_ext < 13; i++) ext[n_ext++] = sdl_ext[i];
+    }
     uint32_t ni = 0;  // VK_EXT_full_screen_exclusive (create_device) needs this one
     vkEnumerateInstanceExtensionProperties(NULL, &ni, NULL);
     VkExtensionProperties *ip = calloc(ni ? ni : 1, sizeof *ip);
@@ -124,6 +138,9 @@ static void create_instance(void) {
         rt_blame(EXIT_CANT_START);
         FATAL("vkCreateInstance: %d (is a Vulkan 1.1 driver installed?)\n", r);
     }
+#ifdef VK_NO_PROTOTYPES
+    vk_globals_resolve_instance(g_vk.inst);
+#endif
     if (validate) {
         PFN_vkCreateDebugUtilsMessengerEXT f =
             (PFN_vkCreateDebugUtilsMessengerEXT)vkGetInstanceProcAddr(g_vk.inst, "vkCreateDebugUtilsMessengerEXT");
@@ -197,6 +214,25 @@ static void pick_device(void) {
     LOG("[vk] using %s, driver %#x\n", g_vk.props.deviceName, g_vk.props.driverVersion);
 }
 
+// [Graphics] CompatibilityMode (off by default; MHGU_COMPAT=0|1): for drivers that lose the device on what other GPUs
+// run fine (issues #502, #535, #541: Intel UHD), optional features that have a fallback of their own are left off, and
+// the stricter out-of-bounds rules are taken where the GPU has them:
+//   - native ASTC textures: decoded on the CPU (textures.c), as on GPUs without ASTC
+//   - VK_EXT_custom_border_color: the nearest standard border colour (textures.c vk_sampler)
+//   - timeline semaphores: a fence per submission (exec.c), the Vulkan 1.1 devices' way
+//   - VK_EXT_robustness2 (robustBufferAccess2, robustImageAccess2), where offered: reads past a buffer's or an image's
+//     end give zeros, writes there are dropped
+//   - 64-bit integers in shaders: the translator does carries, funnel shifts and global memory addresses in 32-bit
+//     words (maxwell_no_int64; issue #535's GPU has no shaderInt64), and shaderInt64 is not enabled. These programs
+//     have cache keys of their own (exec.c prog_content_key): the ones translated with it off stay for later.
+// Each part has a variable of its own that wins over the setting (1 on, 0 off), to find which one a driver needs:
+// MHGU_VK_NO_ASTC, MHGU_VK_NO_CUSTOM_BORDER, MHGU_VK_FENCES, MHGU_VK_ROBUST2, MHGU_VK_NO_INT64. Device creation only:
+// a restart.
+static bool vk_compat(const char *env) {
+    const char *e = getenv(env);
+    return e && *e ? atoi(e) != 0 : g_config.compat_mode != 0;
+}
+
 static void create_device(void) {
     uint32_t ne = 0;
     vkEnumerateDeviceExtensionProperties(g_vk.phys, NULL, &ne, NULL);
@@ -205,7 +241,21 @@ static void create_device(void) {
     const char *ext[16];
     uint32_t n_ext = 0;
     ext[n_ext++] = VK_KHR_SWAPCHAIN_EXTENSION_NAME;
-    g_vk.custom_border = has_ext(ep, ne, VK_EXT_CUSTOM_BORDER_COLOR_EXTENSION_NAME);
+    bool no_astc = vk_compat("MHGU_VK_NO_ASTC"), no_border = vk_compat("MHGU_VK_NO_CUSTOM_BORDER");
+    bool fences = vk_compat("MHGU_VK_FENCES"), robust2 = false;
+    maxwell_no_int64 = vk_compat("MHGU_VK_NO_INT64");
+#ifdef VK_EXT_robustness2
+    robust2 = vk_compat("MHGU_VK_ROBUST2") && has_ext(ep, ne, VK_EXT_ROBUSTNESS_2_EXTENSION_NAME);
+    VkPhysicalDeviceRobustness2FeaturesEXT r2 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ROBUSTNESS_2_FEATURES_EXT};
+    if (robust2) {
+        VkPhysicalDeviceFeatures2 q = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, .pNext = &r2};
+        vkGetPhysicalDeviceFeatures2(g_vk.phys, &q);
+        r2.nullDescriptor = VK_FALSE;  // (what the backend never needs: only the two out-of-bounds rules)
+        robust2 = r2.robustBufferAccess2 || r2.robustImageAccess2;
+    }
+    if (robust2) ext[n_ext++] = VK_EXT_ROBUSTNESS_2_EXTENSION_NAME;
+#endif
+    g_vk.custom_border = has_ext(ep, ne, VK_EXT_CUSTOM_BORDER_COLOR_EXTENSION_NAME) && !no_border;
     if (g_vk.custom_border) ext[n_ext++] = VK_EXT_CUSTOM_BORDER_COLOR_EXTENSION_NAME;
     g_vk.divisor = has_ext(ep, ne, VK_EXT_VERTEX_ATTRIBUTE_DIVISOR_EXTENSION_NAME);
     if (g_vk.divisor) ext[n_ext++] = VK_EXT_VERTEX_ATTRIBUTE_DIVISOR_EXTENSION_NAME;
@@ -246,7 +296,7 @@ static void create_device(void) {
     VkPhysicalDeviceFeatures2 have = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2,
                                       .pNext = g_vk.api11 ? (void *)&s16_have : (void *)&f11_have};
     vkGetPhysicalDeviceFeatures2(g_vk.phys, &have);
-    g_vk.fences = !f12_have.timelineSemaphore;
+    g_vk.fences = !f12_have.timelineSemaphore || fences;
     // Turnip (Mesa's Adreno driver) on Android's KGSL: a completion check can wait for the GPU there, so none are made
     // (exec.c "No status polls", issue #444). MHGU_VK_NO_POLL=1 / 0 turns that on / off on any device.
 #ifdef __ANDROID__
@@ -302,7 +352,7 @@ static void create_device(void) {
     b->samplerAnisotropy = h->samplerAnisotropy;
     g_vk.max_aniso = h->samplerAnisotropy ? fmaxf(1, g_vk.props.limits.maxSamplerAnisotropy) : 1;
     b->textureCompressionBC = g_vk.bc = h->textureCompressionBC && !(getenv("MHGU_NO_BC") && atoi(getenv("MHGU_NO_BC")));
-    b->textureCompressionASTC_LDR = h->textureCompressionASTC_LDR;
+    b->textureCompressionASTC_LDR = g_vk.astc = h->textureCompressionASTC_LDR && !no_astc;
     b->shaderInt64 = h->shaderInt64;
     b->depthBiasClamp = h->depthBiasClamp;
     b->depthClamp = h->depthClamp;
@@ -319,7 +369,9 @@ static void create_device(void) {
     if (g_config.fsr && !g_vk.api11) {  // FSR: its shaders write images declared without a format, and have 16-bit float variants
         b->shaderStorageImageWriteWithoutFormat = g_vk.fsr_storage_wo_format = h->shaderStorageImageWriteWithoutFormat;
         b->shaderStorageImageReadWithoutFormat = h->shaderStorageImageReadWithoutFormat;
-        f12.shaderFloat16 = b->shaderInt16 = g_vk.fsr_fp16 = f12_have.shaderFloat16 && h->shaderInt16;  // (both, or neither)
+        // (both, or neither; MHGU_FSR_FP16=0: neither, FSR's 32-bit float shaders, issue #529's RADV static)
+        bool fp16_off = getenv("MHGU_FSR_FP16") && !atoi(getenv("MHGU_FSR_FP16"));
+        f12.shaderFloat16 = b->shaderInt16 = g_vk.fsr_fp16 = f12_have.shaderFloat16 && h->shaderInt16 && !fp16_off;
     }
     if (!h->shaderInt64) LOG("[vk] warning: no shaderInt64 (64-bit address math in shaders)\n");
 #ifdef VK_EXT_depth_bias_control
@@ -328,12 +380,34 @@ static void create_device(void) {
         .leastRepresentableValueForceUnormRepresentation = VK_TRUE, .pNext = f.pNext};
     if (bias_ctl) f.pNext = &bias;
 #endif
+#ifdef VK_EXT_robustness2
+    if (robust2) {
+        r2.robustBufferAccess2 = r2.robustBufferAccess2 && b->robustBufferAccess;  // (it needs robustBufferAccess on)
+        r2.pNext = f.pNext;
+        f.pNext = &r2;
+    }
+#endif
+    if (maxwell_no_int64) b->shaderInt64 = VK_FALSE;  // (the shaders have no 64-bit integers)
+    if (no_astc || no_border || fences || robust2 || maxwell_no_int64 || g_config.compat_mode) {
+        bool rb2 = false, ri2 = false;
+#ifdef VK_EXT_robustness2
+        rb2 = robust2 && r2.robustBufferAccess2, ri2 = robust2 && r2.robustImageAccess2;
+#endif
+        LOG("[vk] compatibility mode: native ASTC %s, custom border colours %s, %s, robustness2 %s, %s\n",
+            no_astc ? "off" : "as the GPU offers", no_border ? "off" : "as the GPU offers",
+            fences ? "fences for submissions" : "timeline semaphores as the GPU offers",
+            rb2 && ri2 ? "buffers and images" : rb2 ? "buffers" : ri2 ? "images" : "not used",
+            maxwell_no_int64 ? "shaders in 32-bit integers" : "64-bit integers in shaders as the GPU offers");
+    }
     float prio = 1.0f;
     VkDeviceQueueCreateInfo qi = {.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, .queueFamilyIndex = g_vk.qfam,
                                   .queueCount = 1, .pQueuePriorities = &prio};
     VkDeviceCreateInfo di = {.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, .pNext = &f, .queueCreateInfoCount = 1,
                              .pQueueCreateInfos = &qi, .enabledExtensionCount = n_ext, .ppEnabledExtensionNames = ext};
     VK_CHECK(vkCreateDevice(g_vk.phys, &di, NULL, &g_vk.dev));
+#ifdef VK_NO_PROTOTYPES
+    vk_globals_resolve_device(g_vk.dev);
+#endif
 #ifdef VK_EXT_depth_bias_control
     if (bias_ctl) g_vk.set_depth_bias2 = (PFN_vkCmdSetDepthBias2EXT)vkGetDeviceProcAddr(g_vk.dev, "vkCmdSetDepthBias2EXT");
 #endif
@@ -351,7 +425,7 @@ static void create_device(void) {
         LOG("[vk] Vulkan 1.1 path: api11 %d, fences %d, no mirror clamp %d\n", g_vk.api11, g_vk.fences, g_vk.no_mirror_clamp);
     vkGetDeviceQueue(g_vk.dev, g_vk.qfam, 0, &g_vk.queue);
     LOG("[vk] features: divisor %d, custom border %d, BC %d, ASTC %d, exclusive full screen off %d\n", g_vk.divisor,
-        g_vk.custom_border, g_vk.bc, h->textureCompressionASTC_LDR, no_exclusive);
+        g_vk.custom_border, g_vk.bc, g_vk.astc, no_exclusive);
 
     // MSAA (settings): as many samples as asked for that colour and depth attachments both support and shaders can
     // read from depth (its resolve is a shader: exec.c vk_ms_resolve)
@@ -740,12 +814,46 @@ static VkSemaphore binary_semaphore(void) {
 }
 
 #ifdef __ANDROID__
-static void *surface_window;  // the window g_vk.surface was made for
+static void *surface_window;  // the window g_vk.surface was made for, held (ANativeWindow_acquire) while it is
 
 static void *android_window(void) {
     return SDL_GetPointerProperty(SDL_GetWindowProperties(ui_window()), SDL_PROP_WINDOW_ANDROID_WINDOW_POINTER, NULL);
 }
 
+// The window the game's picture goes on, held for the caller (ANativeWindow_release it): the second display's while
+// [Dual Screen] SwapScreens has the game there (second_display_android.c), else SDL's. NULL: none now (the app away).
+static void *game_window_hold(void) {
+#ifdef MHGU_DUAL_SCREEN
+    void *w = second_display_game_window();
+    if (w) return w;
+#endif
+    void *s = android_window();
+    if (s) ANativeWindow_acquire((ANativeWindow *)s);
+    return s;
+}
+#endif
+
+// (every platform: backend_init makes the first surface with it. win: Android's window for it, SDL's or the second
+// display's (game_window_hold); elsewhere unused. A chosen driver is Android's only)
+static bool make_surface(void *win) {
+#ifdef __ANDROID__
+    if (vk_driver_custom()) return vk_driver_create_surface(g_vk.inst, win, &g_vk.surface);
+    if (win != android_window()) {  // (not SDL's window: made here as SDL would make it)
+        PFN_vkGetInstanceProcAddr gipa = (PFN_vkGetInstanceProcAddr)SDL_Vulkan_GetVkGetInstanceProcAddr();
+        PFN_vkCreateAndroidSurfaceKHR create = gipa ? (PFN_vkCreateAndroidSurfaceKHR)gipa(g_vk.inst, "vkCreateAndroidSurfaceKHR") : NULL;
+        VkAndroidSurfaceCreateInfoKHR ci = {.sType = VK_STRUCTURE_TYPE_ANDROID_SURFACE_CREATE_INFO_KHR,
+                                            .window = (struct ANativeWindow *)win};
+        VkResult r = create ? create(g_vk.inst, &ci, NULL, &g_vk.surface) : VK_ERROR_EXTENSION_NOT_PRESENT;
+        if (r != VK_SUCCESS) SDL_SetError("vkCreateAndroidSurfaceKHR: %d", (int)r);
+        return r == VK_SUCCESS;
+    }
+#else
+    (void)win;
+#endif
+    return SDL_Vulkan_CreateSurface(ui_window(), g_vk.inst, NULL, &g_vk.surface);
+}
+
+#ifdef __ANDROID__
 static void surface_destroy(void) {
     vk_wait_seq(vk_pending_seq() - 1);
     vkDeviceWaitIdle(g_vk.dev);
@@ -763,26 +871,40 @@ static void surface_destroy(void) {
     }
     if (g_vk.swapchain) vkDestroySwapchainKHR(g_vk.dev, g_vk.swapchain, NULL);
     g_vk.swapchain = VK_NULL_HANDLE;
-    SDL_Vulkan_DestroySurface(g_vk.inst, g_vk.surface, NULL);
+    if (vk_driver_custom()) vk_driver_destroy_surface(g_vk.inst, g_vk.surface);
+    else SDL_Vulkan_DestroySurface(g_vk.inst, g_vk.surface, NULL);
     g_vk.surface = VK_NULL_HANDLE;
+    if (surface_window) ANativeWindow_release((ANativeWindow *)surface_window);
     surface_window = NULL;
+#ifdef MHGU_DUAL_SCREEN
+    second_display_game_window_using(NULL);  // (the second display's window, if it was that, may go now)
+#endif
 }
 
 // Is there a surface to draw on? Lets go of a dead one (a window can only have one surface, and the memory is better
-// given back while the app is away) and makes one on the window Android has now.
+// given back while the app is away) and makes one on the window Android has now: SDL's, or with [Dual Screen]
+// SwapScreens the second display's (the game moves between the two at once: second_display_android.c).
 static bool surface_ready(void) {
-    void *win = android_window();
-    if (win && win == surface_window && !surface_lost) return true;
+    void *win = game_window_hold();
+    if (win && win == surface_window && !surface_lost) {
+        ANativeWindow_release((ANativeWindow *)win);  // (surface_window holds it already)
+        return true;
+    }
     if (g_vk.swapchain) LOG("[vk] the window went away: surface closed\n");
     if (g_vk.surface) surface_destroy();
     surface_lost = false;
     if (!win) return false;
-    if (!SDL_Vulkan_CreateSurface(ui_window(), g_vk.inst, NULL, &g_vk.surface)) {
-        LOG("[vk] no new surface yet: %s\n", SDL_GetError());
+    if (!make_surface(win)) {
+        if (!vk_driver_custom()) LOG("[vk] no new surface yet: %s\n", SDL_GetError());
+        else LOG("[vk] no new surface yet (driver %s)\n", vk_driver_name());
         g_vk.surface = VK_NULL_HANDLE;
+        ANativeWindow_release((ANativeWindow *)win);
         return false;
     }
-    surface_window = win;
+    surface_window = win;  // (keeps the hold)
+#ifdef MHGU_DUAL_SCREEN
+    second_display_game_window_using(win);
+#endif
     create_swapchain();
     return !surface_lost;
 }
@@ -909,9 +1031,10 @@ static void *shot_thread(void *arg) {
 }
 
 // End the window image's render pass and present it. shot_path: also save the window image as PNG (shot_notify:
-// with a notice on screen once it is written).
-static void frame_end(const char *shot_path, bool shot_notify) {
-    if (!cur_frame.ok) return;
+// with a notice on screen once it is written). True: the image was presented (vkQueuePresentKHR succeeded, or
+// SUBOPTIMAL, which still presents); false: nothing reached the screen (out of date, surface lost, other errors).
+static bool frame_end(const char *shot_path, bool shot_notify) {
+    if (!cur_frame.ok) return false;
     VkCommandBuffer cb = vk_cmd();
     vkCmdEndRenderPass(cb);
     VkSpan shot = {0};
@@ -964,6 +1087,7 @@ static void frame_end(const char *shot_path, bool shot_notify) {
     step_begin(STEP_PRESENT);
     VkResult r = vkQueuePresentKHR(g_vk.queue, &pi);
     step_end();
+    bool presented = r == VK_SUCCESS || r == VK_SUBOPTIMAL_KHR;
     // (Android says SUBOPTIMAL whenever the system turns the image: a new swapchain would be no better. A new
     // window size is caught in frame_begin.)
 #ifdef __ANDROID__
@@ -981,7 +1105,7 @@ static void frame_end(const char *shot_path, bool shot_notify) {
                       // stalled the game ~0.8 s on a Retina Mac)
         vk_wait_seq(seq);
         ShotJob *j = malloc(sizeof *j);
-        if (!j) { LOG("[vk] saving %s failed: out of memory\n", shot_path); return; }
+        if (!j) { LOG("[vk] saving %s failed: out of memory\n", shot_path); return presented; }
         j->w = hdr ? compose.width : g_vk.sc_extent.width, j->h = hdr ? compose.height : g_vk.sc_extent.height;
         j->bgr = !hdr && (g_vk.sc_format == VK_FORMAT_B8G8R8A8_UNORM || g_vk.sc_format == VK_FORMAT_B8G8R8A8_SRGB);
         j->px = malloc((size_t)j->w * j->h * 4);
@@ -995,6 +1119,7 @@ static void frame_end(const char *shot_path, bool shot_notify) {
         if (!j->px || pthread_create(&th, NULL, shot_thread, j) != 0) shot_thread(j);
         else pthread_detach(th);
     }
+    return presented;
 }
 
 bool vk_save_png(const char *path, const uint8_t *rgba, uint32_t w, uint32_t h) {
@@ -1099,7 +1224,9 @@ void backend_present(NvnTexture *t) {
                 if (shot_held) shot_held = 0, overlay_notice_hold(false);
             } else snprintf(path, sizeof path, "shots/frame_%05llu.png", (unsigned long long)(g_frames + 1));
         }
-        frame_end(shot ? path : NULL, notify);
+        // A frame that reached the screen: the startup guard's marker goes (vk_driver_presented, vk_driver.c). Not when
+        // the present failed (out of date, surface lost): that frame never showed, so the guard stays.
+        if (frame_end(shot ? path : NULL, notify)) vk_driver_presented();
     } else {
         vk_submit_extra(VK_NULL_HANDLE, VK_NULL_HANDLE);
     }
@@ -1208,13 +1335,21 @@ void backend_init(void) {
     if (done) return;
     done = true;
     if (!ui_window()) FATAL("no window\n");
+    vk_driver_init();
     create_instance();
 #ifdef __ANDROID__
     while (!android_window()) SDL_Delay(50);  // (minimised right at the start: no window until the app comes back)
+    void *first = android_window();  // (SDL's: SwapScreens moves the game at the first frame, surface_ready)
+    ANativeWindow_acquire((ANativeWindow *)first);
+#else
+    void *first = NULL;
 #endif
-    if (!SDL_Vulkan_CreateSurface(ui_window(), g_vk.inst, NULL, &g_vk.surface)) FATAL("SDL_Vulkan_CreateSurface: %s\n", SDL_GetError());
+    if (!make_surface(first)) {
+        if (!vk_driver_custom()) FATAL("SDL_Vulkan_CreateSurface: %s\n", SDL_GetError());
+        FATAL("the chosen Vulkan driver (%s) made no surface\n", vk_driver_name());
+    }
 #ifdef __ANDROID__
-    surface_window = android_window();
+    surface_window = first;
 #endif
     pick_device();
     create_device();

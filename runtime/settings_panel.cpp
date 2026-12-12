@@ -39,7 +39,7 @@
 extern "C" const char *plat_utf8_path(const char *path, char *buf, size_t size);  // (runtime/platform.h)
 
 namespace {
-enum class View { Main, Keyboard, CloseChanges, Exit, Restart, Reset, Move, Conflicts, KeyCapture, Keybinds, Actions, Changelog, OfflineFriends, PadPick };
+enum class View { Main, Keyboard, CloseChanges, Exit, Restart, Reset, Move, Conflicts, KeyCapture, Keybinds, Actions, Changelog, OfflineFriends, PadPick, KeepScreens };
 enum class Command { None, Save };
 struct Row {
     std::string id, title, value;
@@ -107,6 +107,11 @@ struct State {
     int capture_bind = -1;     // the keybind (BIND_*) a key is being chosen for; -1: the chat key, -2 the pause key
     bool capture_add = false;  // the key chosen is that keybind's second, else its only one
     bool capture_from_actions = false;  // the keybind or chat key is being chosen from the Game actions screen (Keys)
+    // [Dual Screen] SwapScreens saved and applied at once (Android): KeepScreens asks to keep it, and goes back to
+    // screens_prev at screens_until (SDL_GetTicks) or on Revert, Back or the menu closing (the screen the menu is on
+    // may be one the player can't see or touch). screens_prev -1: nothing asked.
+    int screens_prev = -1;
+    uint64_t screens_until = 0;
 } s;
 std::atomic<bool> request_exit, request_back, is_dirty, is_confirming, is_capturing, capture_mouse, capture_wheel,
     capture_pointing, capture_pad, capture_controller;
@@ -354,7 +359,7 @@ void draw_guides(ImGuiWindow *window, const GuideLayout &layout, float top) {
 }
 bool confirmation() {
     return s.view == View::CloseChanges || s.view == View::Exit || s.view == View::Restart ||
-           s.view == View::Reset;
+           s.view == View::Reset || s.view == View::KeepScreens;
 }
 bool equal(const Config &a, const Config &b) {
 #define SAME(f)                                                                                              \
@@ -382,6 +387,7 @@ bool equal(const Config &a, const Config &b) {
     SAME(fix_kerning);
     SAME(fix_walk_cycle);
     SAME(bold_text);
+    SAME(compat_mode);
     SAME(hdr);
     SAME(hdr_peak);
     SAME(hdr_game);
@@ -405,11 +411,18 @@ bool equal(const Config &a, const Config &b) {
     SAME(face_buttons);
     SAME(stick_deadzone[0]);
     SAME(stick_deadzone[1]);
+    SAME(camera_key_speed);
+    SAME(stick_camera_smoothing);
     SAME(kbm_prompts);
     SAME(ldn_port);
     SAME(sync_small_monsters);
     SAME(lag_compensation);
     SAME(ldn_direct);
+    SAME(ldn_autokick);
+    SAME(ldn_friend_requests);
+    SAME(ldn_friend_online_notices);
+    SAME(ldn_friend_hub_notices);
+    SAME(ldn_friend_status);
     SAME(ldn_ryu_serve);
     SAME(ldn_ryu_serve_port);
     SAME(ldn_room_serve);
@@ -466,7 +479,7 @@ bool equal(const Config &a, const Config &b) {
         return false;
 #ifdef MHGU_DUAL_SCREEN
     if (a.second_display != b.second_display || strcmp(a.bottom_panels, b.bottom_panels) || a.bottom_background != b.bottom_background ||
-        strcmp(a.bottom_wallpaper, b.bottom_wallpaper) || a.bottom_window != b.bottom_window)
+        strcmp(a.bottom_wallpaper, b.bottom_wallpaper) || a.bottom_window != b.bottom_window || a.swap_screens != b.swap_screens)
         return false;
 #endif
     for (int n = 0; n < 4; ++n)
@@ -551,7 +564,54 @@ void discard() {
     s.error.clear();
     s.saved_notice = false;
 }
+#ifdef MHGU_DUAL_SCREEN
+// [Dual Screen] SwapScreens changed by Save (applied at once): KeepScreens asks whether to keep it for 15 seconds.
+// (over the tab, whatever dialog the Save came from: Keep or Go back returns to the tab)
+constexpr uint64_t KEEP_SCREENS_MS = 15000;
+void screens_ask(int previous) {
+    s.screens_prev = previous;
+    s.screens_until = SDL_GetTicks() + KEEP_SCREENS_MS;
+    s.view = View::Main;
+    s.origins.clear();
+    s.focus = "dual.swap";  // (where Keep or Go back returns to)
+    push(View::KeepScreens, "screens.keep");
+}
+// Back to the screens as they were: in the ini too (only SwapScreens: nothing else changed since that Save)
+void screens_revert() {
+    if (s.screens_prev < 0)
+        return;
+    int prev = s.screens_prev;
+    s.screens_prev = -1;
+    g_config.swap_screens = s.draft.swap_screens = s.saved.swap_screens = prev;
+    config_second_display_request();  // (applied by the UI thread: nvn/vulkan/second_display_android.c)
+    char error[512];
+    Config c = s.saved;
+    if (!config_save(&c, error, sizeof error))
+        s.error = settings_text(s.draft.language, error);
+    if (s.view == View::KeepScreens)
+        pop();
+}
+void screens_keep() {
+    s.screens_prev = -1;
+    if (s.view == View::KeepScreens)
+        pop();
+}
+bool screens_asking() { return s.screens_prev >= 0; }
+// Each frame, open or not: the time up (or the menu closed without Keep) goes back
+void screens_tick(bool open) {
+    if (s.screens_prev >= 0 && (!open || SDL_GetTicks() >= s.screens_until))
+        screens_revert();
+}
+#else
+bool screens_asking() { return false; }
+#endif
 void ask_back(bool *open) {
+#ifdef MHGU_DUAL_SCREEN
+    if (s.view == View::KeepScreens) {  // (Back is Revert)
+        screens_revert();
+        return;
+    }
+#endif
     if (s.dropdown.open)
         close_dropdown();
     else if (s.view != View::Main) {
@@ -880,31 +940,42 @@ std::string my_hub_code() {
     return raw;
 }
 // A friend's row; after removing one the focus goes to the Remove friends row given (the removed row is gone). A friend
-// in the hub you're in has nothing to join.
-void friend_row(std::vector<Row> &rows, const LdnFriend &f, const char *remove_row, const std::string &my_hub) {
+// in the hub you're in has nothing to join. Confirm joins a friend's hub; while you host one (invite: ldn_can_invite),
+// it invites a friend online who has no hub to join to yours.
+void friend_row(std::vector<Row> &rows, const LdnFriend &f, const char *remove_row, const std::string &my_hub,
+                bool invite = false) {
     Row r;
     r.id = std::string("friend.") + f.code;
     r.title = f.name;
     bool here = f.hub[0] && !SDL_strcasecmp(f.hub, my_hub.c_str());
     bool hub = f.hub[0] && !here;
+    invite = invite && !hub && !here && f.mutual && f.state != LDN_FRIEND_OFFLINE && f.state != LDN_FRIEND_UNKNOWN;
     switch (f.state) {
-    case LDN_FRIEND_ONLINE: r.value = tr("Online"); break;
-    case LDN_FRIEND_HOSTING: r.value = hub ? tr("Hosting a hub (Confirm joins)") : tr("Hosting a hub"); break;
+    case LDN_FRIEND_ONLINE: r.value = invite ? tr("Online (Confirm invites)") : tr("Online"); break;
+    case LDN_FRIEND_BUSY: r.value = invite ? tr("Do not disturb (Confirm invites)") : tr("Do not disturb"); break;
+    case LDN_FRIEND_HOSTING:
+        r.value = f.invites_us && hub ? tr("Invites you (Confirm joins)")
+                : hub                 ? tr("Hosting a hub (Confirm joins)")
+                                      : tr("Hosting a hub");
+        break;
     case LDN_FRIEND_IN_HUB: r.value = hub ? tr("In a hub (Confirm joins)") : tr("In a hub"); break;
     case LDN_FRIEND_OFFLINE: r.value = tr("Offline"); break;
     default: r.value = "..."; break;
     }
     if (here) r.value = tr("In your hub");
+    if (invite && f.invited) r.value = tr("Invited to your hub");
     if (removing) r.value = tr("Confirm removes");
     r.help = f.code;
     std::string fc = f.code, hc = f.hub, after = remove_row;
-    r.enabled = removing || hub;
-    r.activate = [fc, hc, after]() {
+    r.enabled = removing || hub || invite;
+    r.activate = [fc, hc, after, invite]() {
         if (removing) {
             ldn_friend_remove(fc.c_str());
             focus(after);
         } else if (!hc.empty())
             ldn_join_code(hc.c_str(), nullptr);
+        else if (invite)
+            ldn_friend_invite(fc.c_str());
     };
     rows.push_back(std::move(r));
 }
@@ -953,7 +1024,7 @@ void friends_rows(std::vector<Row> &rows) {
     case LDN_INVITE_FAILED: j.value = tr("No answer"); break;
     default: j.value = tr("Enter a code"); break;
     }
-    j.help = tr("Enter a hub's session code: the hub server finds the hub, and it comes first in Join Hub for the next 10 minutes. Then search for hubs in the game and pick it.");
+    j.help = tr("Enter a hub's session code: the hub server finds the hub, and the game joins it right away, or once you're back in a town. If that fails, it comes first in Join Hub for the next 10 minutes.");
     j.activate = []() {
         keyboard(tr("Join by code"), "", 12, [](const std::string &typed, std::string &error) {
             if (ldn_join_code(typed.c_str(), nullptr)) return true;
@@ -964,6 +1035,10 @@ void friends_rows(std::vector<Row> &rows) {
     rows.push_back(std::move(j));
 
     header(rows, "friends.header", tr("Friends"));
+    add_choice(rows, "friend.status", "Your status", s.draft.ldn_friend_status,
+               {tr("Online"), tr("Do not disturb"), tr("Appear offline")}, [](int v) { s.draft.ldn_friend_status = v; },
+               ini("FriendStatus"));
+    rows.back().help = tr("What your friends see of you. Online: what you're doing, and they can join your hub. Do not disturb: you show as online, but friends can't join your hub from their Friends tab or Discord, and no friend notices pop up for you. Appear offline: you look offline to your friends while you still see them.");
     add_bool(rows, "friend.requests", "Friend requests", &s.draft.ldn_friend_requests, ini("FriendRequests"));
     rows.back().help = tr("Players can send you friend requests, and the other hunters in your hub see your friend code to add you. A request you reject stays rejected until the game restarts, unless you add that player yourself. Off: no requests, and your code isn't shared in hubs; you can still add friends by their code.");
     add_bool(rows, "friend.online", "Friend online notices", &s.draft.ldn_friend_online_notices, ini("FriendOnlineNotices"));
@@ -1042,11 +1117,12 @@ void friends_rows(std::vector<Row> &rows) {
     }
     int shown = 0, offline = 0;
     std::string my_hub = my_hub_code();
+    bool invite = ldn_can_invite();
     for (int i = 0; i < n; i++) {
         if (list[i].state == LDN_FRIEND_OFFLINE)
             offline++;
         else
-            friend_row(rows, list[i], "friend.remove", my_hub), shown++;
+            friend_row(rows, list[i], "friend.remove", my_hub, invite), shown++;
     }
     if (!shown && n) {
         Row none;
@@ -2166,6 +2242,7 @@ void reset_section() {
         c.fix_kerning = f.fix_kerning;
         c.fix_walk_cycle = f.fix_walk_cycle;
         c.bold_text = f.bold_text;
+        c.compat_mode = f.compat_mode;
         c.hdr = f.hdr;
         c.hdr_peak = f.hdr_peak;
         c.hdr_game = f.hdr_game;
@@ -2195,6 +2272,8 @@ void reset_section() {
         c.face_buttons = f.face_buttons;
         c.stick_deadzone[0] = f.stick_deadzone[0];
         c.stick_deadzone[1] = f.stick_deadzone[1];
+        c.camera_key_speed = f.camera_key_speed;
+        c.stick_camera_smoothing = f.stick_camera_smoothing;
         SDL_strlcpy(c.controller, f.controller, sizeof c.controller);
         c.background_input = f.background_input;
         c.kbm_prompts = f.kbm_prompts;
@@ -2219,6 +2298,7 @@ void reset_section() {
         SDL_strlcpy(c.ldn_server, f.ldn_server, sizeof c.ldn_server);
         SDL_strlcpy(c.ldn_key, f.ldn_key, sizeof c.ldn_key);
         c.ldn_direct = f.ldn_direct;
+        c.ldn_autokick = f.ldn_autokick;
         c.ldn_ryu_serve = f.ldn_ryu_serve;
         c.ldn_ryu_serve_port = f.ldn_ryu_serve_port;
         c.ldn_room_serve = f.ldn_room_serve;
@@ -2235,6 +2315,7 @@ void reset_section() {
         c.ldn_friend_requests = f.ldn_friend_requests;
         c.ldn_friend_online_notices = f.ldn_friend_online_notices;
         c.ldn_friend_hub_notices = f.ldn_friend_hub_notices;
+        c.ldn_friend_status = f.ldn_friend_status;
         break;
     case MISC_PAGE:
         c.sync_small_monsters = f.sync_small_monsters;
@@ -2267,6 +2348,7 @@ void reset_section() {
         SDL_strlcpy(c.bottom_panels, f.bottom_panels, sizeof c.bottom_panels);
         c.bottom_background = f.bottom_background;
         SDL_strlcpy(c.bottom_wallpaper, f.bottom_wallpaper, sizeof c.bottom_wallpaper);
+        c.swap_screens = f.swap_screens;
 #endif
         break;
 #endif
@@ -2592,6 +2674,10 @@ void dual_screen_rows(std::vector<Row> &r) {
 #endif
     if (!there) return;
     if (!c.second_display) return;  // (its options only while it is on)
+#ifdef __ANDROID__
+    add_bool(r, "dual.swap", "Swap screens", &c.swap_screens, ini("SwapScreens"));
+    r.back().help = tr("The game on the second screen and the bottom screen on the one the app opened on, for devices whose second screen is the top one (such as the Retroid Dual Screen add-on). Applies at Save; keep it within 15 seconds or the screens switch back by themselves.");
+#endif
     constexpr int n = (int)(sizeof bottom_layouts / sizeof bottom_layouts[0]);
     std::vector<std::string> names;
     int now = n;
@@ -2778,6 +2864,7 @@ std::vector<Row> main_rows() {
         add_bool(r, "walkcycle", "Smooth walk cycle", &c.fix_walk_cycle, ini("FixWalkCycle"));
         r.back().help = tr("Evens out the lurch forward the village walk makes once every stride. Takes effect after a restart.");
         add_bool(r, "boldtext", "Bold text", &c.bold_text, ini("BoldText"));
+        add_bool(r, "compat", "Compatibility mode", &c.compat_mode, ini("CompatibilityMode"));
         add_bool(r, "fsr", "FSR", &c.fsr, ini("FSR"));
         if (c.hdr) {  // (FSR's input stays 8-bit: with HDR it is off, config.c)
             r.back().enabled = false;
@@ -2828,6 +2915,9 @@ std::vector<Row> main_rows() {
                (int)hi("LeftStickDeadzone"), 1, ini("LeftStickDeadzone"));
         number(r, "stick.right", "Right stick dead zone (%)", &c.stick_deadzone[1], (int)lo("RightStickDeadzone"),
                (int)hi("RightStickDeadzone"), 1, ini("RightStickDeadzone"));
+        add_bool(r, "camera.smooth", "Stick camera smoothing", &c.stick_camera_smoothing, ini("StickCameraSmoothing"));
+        number(r, "camera.keys", "Camera key speed (degrees/s)", &c.camera_key_speed, (int)lo("CameraKeySpeed"),
+               (int)hi("CameraKeySpeed"), 5, ini("CameraKeySpeed"));
         add_bool(r, "background", "Background input", &c.background_input, ini("BackgroundInput"));
         add_bool(r, "kbm.prompts", "Keyboard button prompts", &c.kbm_prompts, ini("KeyboardPrompts"));
         add_choice(r, "combo", "Combo input window", c.combo_window, {tr("Lenient"), tr("Strict")},
@@ -2860,6 +2950,7 @@ std::vector<Row> main_rows() {
         hub_check(r);
         add_bool(r, "direct", "Direct connections", &c.ldn_direct, ini("Direct"));
         r.back().help = tr("In an internet hub, your game and the host's send their packets straight to each other when both routers let them, for a lower ping; else through the hub server. The other player's game then sees your IP address. Off: always through the hub server.");
+        add_bool(r, "autokick", "Autokick Cheaters (Experimental)", &c.ldn_autokick, ini("AutokickCheaters"));
         // (all of them take effect at the next start: config.c marks them restart)
         header(r, "crossplay.header", tr("Emulator Crossplay"));
         add_bool(r, "ryu.serve", "Host for Ryujinx players", &c.ldn_ryu_serve, ini("RyuServe"));
@@ -3094,6 +3185,13 @@ std::vector<Row> main_rows() {
         r.back().help = tr("Adds a mod from a .zip file anywhere on this device. The app checks the zip's layout and offers to fix it if the game couldn't find the mod's files. Close and reopen the app to load it.");
         action(r, "import.mod.folder", tr("Import mod (folder)"), []() { ui_request_import(6); });
         r.back().help = tr("Adds a mod from a folder anywhere on this device. The app checks the folder's layout and offers to fix it if the game couldn't find the mod's files. Close and reopen the app to load it.");
+        action(r, "driver", tr("Vulkan driver"), []() { ui_request_import(13); });
+        {
+            char label[256];
+            android_driver_label(label, sizeof label);
+            r.back().value = *label ? label : tr("System driver (default)");
+        }
+        r.back().help = tr("Which Vulkan driver the game runs on: this device's own, or one you imported (a Mesa Turnip build, for example) into the app's drivers folder. The screen lists the drivers it finds and takes a .zip. The app restarts to use the new one. Only a driver built for this device's GPU works; a driver that cannot be opened is logged and the game starts on the system one.");
         action(r, "import.game", tr("Import game files"), []() { ui_request_import(1); });
         r.back().help = tr("Copies the exefs and romfs folders into the app from any folder on this device, replacing the game files it has, and uses them from now on. The app closes afterwards.");
 #ifdef MHGU_DUAL_SCREEN
@@ -3168,7 +3266,14 @@ bool save() {
     g_config.bottom_background = s.draft.bottom_background;
     SDL_strlcpy(g_config.bottom_wallpaper, s.draft.bottom_wallpaper, sizeof g_config.bottom_wallpaper);
     g_config.bottom_window = s.draft.bottom_window;
+    int swapped_before = g_config.swap_screens;
+    g_config.swap_screens = s.draft.swap_screens;
     config_second_display_request();  // (applied by the UI thread: nvn/vulkan/second_display*.c)
+#ifdef __ANDROID__
+    // (the game moved to the other screen, or back: kept only once the player says so, below)
+    if (swapped_before != g_config.swap_screens && g_config.second_display && config_second_display_available())
+        screens_ask(swapped_before);
+#endif
 #endif
     s.saved_notice = true;
     s.error.clear();
@@ -3320,13 +3425,20 @@ std::vector<Row> rows_for_view(bool *open) {
             s.position_override = true;
             pop();
         });
+#ifdef MHGU_DUAL_SCREEN
+    } else if (s.view == View::KeepScreens) {
+        uint64_t now = SDL_GetTicks();
+        int left = now < s.screens_until ? (int)((s.screens_until - now + 999) / 1000) : 0;
+        action(r, "screens.keep", tr("Keep"), []() { screens_keep(); });
+        action(r, "screens.revert", fmt("Go back (%d)", left), []() { screens_revert(); });
+#endif
     } else {
         action(r, "dialog.cancel", tr("Cancel"), []() { pop(); });
         if (s.view == View::Reset)
             action(r, "dialog.reset", tr("Reset"), []() { reset_section(); });
         if (s.view == View::CloseChanges) {
             action(r, "dialog.save", tr("Save and close"), [open]() {
-                if (save())
+                if (save() && !screens_asking())  // (a screen swap to keep first: its question shows instead)
                     *open = false;
             });
             action(r, "dialog.discard", tr("Discard and close"), [open]() {
@@ -3336,7 +3448,7 @@ std::vector<Row> rows_for_view(bool *open) {
         }
         if (s.view == View::Exit) {
             action(r, "dialog.exit", tr((dirty() || pending_text()) ? "Save and exit" : "Exit game"), []() {
-                if ((!dirty() && !pending_text()) || save())
+                if (((!dirty() && !pending_text()) || save()) && !screens_asking())
                     ui_request_action(false);
             });
             if (dirty() || pending_text())
@@ -3344,7 +3456,7 @@ std::vector<Row> rows_for_view(bool *open) {
         }
         if (s.view == View::Restart)
             action(r, "dialog.restart", tr("Save and restart"), []() {
-                if (save())
+                if (save() && !screens_asking())
                     ui_request_action(true);
             });
     }
@@ -3819,6 +3931,9 @@ void settings_panel_before_frame(bool open) {
     }
 }
 void settings_panel(bool *open) {
+#ifdef MHGU_DUAL_SCREEN
+    screens_tick(*open);
+#endif
     if (!*open) {
         s.editing = false;
         is_dirty = false;
@@ -4068,6 +4183,8 @@ void settings_panel(bool *open) {
                                 : tr(s.view == View::Exit         ? "Exit game?"
                                      : s.view == View::Restart    ? "Restart game?"
                                      : s.view == View::Reset      ? "Reset this tab?"
+                                     : s.view == View::KeepScreens
+                                         ? "Keep the screens like this? If nothing is chosen, they switch back by themselves."
                                      : s.view == View::Move       ? "Move menu"
                                      : s.view == View::Conflicts  ? "Mod conflicts"
                                      : s.view == View::OfflineFriends ? "Offline friends"
@@ -4172,7 +4289,7 @@ void settings_panel(bool *open) {
     if (s.command != Command::None) {
         auto cmd = s.command;
         s.command = Command::None;
-        if (cmd == Command::Save && save())
+        if (cmd == Command::Save && save() && !screens_asking())
             focus("reset");
     }
     if (!equal(before, s.draft) && dirty())

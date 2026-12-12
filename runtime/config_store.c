@@ -17,6 +17,8 @@
 #endif
 
 static Config saved, startup;
+// (saves come from the settings menu and from the game's own windows: runtime/hle/hubak.c, on the game's thread)
+static SDL_SpinLock saved_lock, save_lock;
 static bool have_saved, runtime_ready, runtime_fsr;
 static SDL_AtomicInt window_focused = {1};
 // [Display]
@@ -54,6 +56,8 @@ static SDL_AtomicInt live_vsync = {1};
 // [Controls]
 static SDL_AtomicInt live_face;
 static SDL_AtomicInt live_stick_deadzone[2] = {{39}, {39}};
+static SDL_AtomicInt live_camera_key_speed = {165};
+static SDL_AtomicInt live_stick_camera_smoothing = {1};
 static SDL_SpinLock live_controller_lock;  // [Controls] Controller (runtime/host_input.c)
 static char live_controller[sizeof saved.controller] = "Auto";
 static int live_controller_gen;
@@ -76,9 +80,11 @@ static SDL_AtomicInt live_ldn_port;
 static SDL_AtomicInt live_sync_zako;
 static SDL_AtomicInt live_lagcomp;
 static SDL_AtomicInt live_ldn_direct;
+static SDL_AtomicInt live_autokick;
 static SDL_AtomicInt live_friend_requests;
 static SDL_AtomicInt live_friend_online_notices;
 static SDL_AtomicInt live_friend_hub_notices;
+static SDL_AtomicInt live_friend_status;
 static SDL_AtomicInt live_share_urgent;
 static SDL_AtomicInt live_share_deviant;
 // [Monster HP, Village Quests]
@@ -131,6 +137,9 @@ static void publish_live(const Config *c, bool all) {
     if (all || c->face_buttons != saved.face_buttons) SDL_SetAtomicInt(&live_face, c->face_buttons);
     for (int i = 0; i < 2; i++)
         if (all || c->stick_deadzone[i] != saved.stick_deadzone[i]) SDL_SetAtomicInt(&live_stick_deadzone[i], c->stick_deadzone[i]);
+    if (all || c->camera_key_speed != saved.camera_key_speed) SDL_SetAtomicInt(&live_camera_key_speed, c->camera_key_speed);
+    if (all || c->stick_camera_smoothing != saved.stick_camera_smoothing)
+        SDL_SetAtomicInt(&live_stick_camera_smoothing, c->stick_camera_smoothing);
     if (all || strcmp(c->controller, saved.controller)) {
         SDL_LockSpinlock(&live_controller_lock);
         SDL_strlcpy(live_controller, c->controller, sizeof live_controller);
@@ -197,18 +206,22 @@ static void publish_live(const Config *c, bool all) {
     if (all || c->sync_small_monsters != saved.sync_small_monsters) SDL_SetAtomicInt(&live_sync_zako, c->sync_small_monsters);
     if (all || c->lag_compensation != saved.lag_compensation) SDL_SetAtomicInt(&live_lagcomp, c->lag_compensation);
     if (all || c->ldn_direct != saved.ldn_direct) SDL_SetAtomicInt(&live_ldn_direct, c->ldn_direct);
+    if (all || c->ldn_autokick != saved.ldn_autokick) SDL_SetAtomicInt(&live_autokick, c->ldn_autokick);
     if (all || c->ldn_friend_requests != saved.ldn_friend_requests) SDL_SetAtomicInt(&live_friend_requests, c->ldn_friend_requests);
     if (all || c->ldn_friend_online_notices != saved.ldn_friend_online_notices)
         SDL_SetAtomicInt(&live_friend_online_notices, c->ldn_friend_online_notices);
     if (all || c->ldn_friend_hub_notices != saved.ldn_friend_hub_notices)
         SDL_SetAtomicInt(&live_friend_hub_notices, c->ldn_friend_hub_notices);
+    if (all || c->ldn_friend_status != saved.ldn_friend_status) SDL_SetAtomicInt(&live_friend_status, c->ldn_friend_status);
     if (all || c->bonus_content != saved.bonus_content) SDL_SetAtomicInt(&live_bonus, c->bonus_content);
     if (all || c->save_backups != saved.save_backups || c->backups_on != saved.backups_on)
         SDL_SetAtomicInt(&live_backups, c->backups_on ? c->save_backups : 0);
 }
 void config_store_loaded(const Config *c) {
     publish_live(c, !have_saved);
+    SDL_LockSpinlock(&saved_lock);
     saved = *c; have_saved = true;
+    SDL_UnlockSpinlock(&saved_lock);
     SDL_SetAtomicInt(&language, c->language);
     SDL_SetAtomicInt(&volume, c->volume);
     SDL_SetAtomicInt(&mute_in_background, c->mute_in_background);
@@ -251,6 +264,8 @@ int config_live_msaa(void) { return runtime_fsr ? 1 : SDL_GetAtomicInt(&live_msa
 int config_live_vsync(void) { return SDL_GetAtomicInt(&live_vsync); }
 int config_live_menu_confirm(void) { return SDL_GetAtomicInt(&live_menu_confirm); }
 int config_live_face_buttons(void) { return SDL_GetAtomicInt(&live_face); }
+int config_live_camera_key_speed(void) { return SDL_GetAtomicInt(&live_camera_key_speed); }
+int config_live_stick_camera_smoothing(void) { return SDL_GetAtomicInt(&live_stick_camera_smoothing); }
 int config_live_stick_deadzone(int stick) { return SDL_GetAtomicInt(&live_stick_deadzone[stick != 0]); }
 int config_live_controller(char *buf, size_t size) {
     SDL_LockSpinlock(&live_controller_lock);
@@ -304,9 +319,11 @@ int config_live_ldn_port(void) { return SDL_GetAtomicInt(&live_ldn_port); }
 int config_live_sync_small_monsters(void) { return SDL_GetAtomicInt(&live_sync_zako); }
 int config_live_lag_compensation(void) { return SDL_GetAtomicInt(&live_lagcomp); }
 int config_live_ldn_direct(void) { return SDL_GetAtomicInt(&live_ldn_direct); }
+int config_live_autokick(void) { return SDL_GetAtomicInt(&live_autokick); }
 int config_live_friend_requests(void) { return SDL_GetAtomicInt(&live_friend_requests); }
 int config_live_friend_online_notices(void) { return SDL_GetAtomicInt(&live_friend_online_notices); }
 int config_live_friend_hub_notices(void) { return SDL_GetAtomicInt(&live_friend_hub_notices); }
+int config_live_friend_status(void) { return SDL_GetAtomicInt(&live_friend_status); }
 int config_live_bonus_content(void) { return SDL_GetAtomicInt(&live_bonus); }
 int config_live_save_backups(void) { return SDL_GetAtomicInt(&live_backups); }
 void config_live_ldn_join(char *join, size_t size) {
@@ -349,7 +366,12 @@ void config_live_ldn(char *server, size_t server_size, char *key, size_t key_siz
     SDL_UnlockSpinlock(&live_ldn_lock);
 }
 int config_language(void) { return SDL_GetAtomicInt(&language); }
-Config config_editable(void) { return saved; }
+Config config_editable(void) {
+    SDL_LockSpinlock(&saved_lock);
+    Config c = saved;
+    SDL_UnlockSpinlock(&saved_lock);
+    return c;
+}
 float config_audio_gain(void) {
     if (SDL_GetAtomicInt(&mute_in_background) && !SDL_GetAtomicInt(&window_focused)) return 0.0f;
     return SDL_GetAtomicInt(&volume) / 100.0f;
@@ -436,7 +458,14 @@ static bool line_says(const Entry *e, const char *eq, const Config *c) {
     Config read = *c;
     return config_parse(e->setting, v, &read) && config_equal(e->setting, &read, c);
 }
+static bool save_file(const Config *c, char *error, size_t error_size);
 bool config_save(const Config *c, char *error, size_t error_size) {
+    SDL_LockSpinlock(&save_lock);  // (one at a time: each rewrites the whole file)
+    bool ok = save_file(c, error, error_size);
+    SDL_UnlockSpinlock(&save_lock);
+    return ok;
+}
+static bool save_file(const Config *c, char *error, size_t error_size) {
     if (!config_validate(c, error, error_size)) return false;
     static Entry entries[ENTRY_MAX];  // (big: off the stack)
     int n = 0;
