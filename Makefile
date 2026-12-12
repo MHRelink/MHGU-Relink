@@ -388,6 +388,24 @@ $(O)/version.id: FORCE
 $(O)/rt/ui.o: extras/icon/mhgurecomp-128.png
 $(O)/rt/main.o: $(O)/version.id
 $(O)/rt/main.o: RTFLAGS += -DMHGU_VERSION='"$(VERSION)"'
+ifeq ($(PLATFORM),windows)
+RT_OBJ += $(O)/rt/cloud_panel.o
+LDFLAGS += -ladvapi32
+$(O)/rt/settings_panel.o $(O)/rt/overlay.o: IMGUIFLAGS += -DMHGU_CLOUD_WINDOWS
+$(O)/rt/settings_panel.o $(O)/rt/overlay.o: runtime/cloud_panel.h
+$(O)/rt/cloud_panel.o: runtime/cloud_panel.cpp runtime/cloud_panel.h runtime/cloud.h
+	@mkdir -p $(dir $@)
+	$(CXX) -std=c++17 $(IMGUIFLAGS) -Wall -Iruntime -c $< -o $@
+
+$(B)/mhgu_cloud.dll: cloud/pc/Cargo.toml cloud/pc/Cargo.lock $(wildcard cloud/pc/src/*.rs) cloud/LICENSE cloud/licenses/PC-dependencies.txt
+	@mkdir -p $(B)/licenses
+	cargo build --manifest-path cloud/pc/Cargo.toml --target-dir $(O)/cloud --locked --release
+	cp cloud/LICENSE $(B)/licenses/MHGUCloud.txt
+	cp cloud/licenses/PC-dependencies.txt $(B)/licenses/MHGUCloud-ThirdParty.txt
+	cp $(O)/cloud/release/mhgu_cloud.dll $@
+$(EXE): | $(B)/mhgu_cloud.dll
+endif
+
 $(O)/rt/settings_panel.o: $(O)/version.id
 $(O)/imgui/imgui/backends/imgui_impl_vulkan.o: IMGUI_VK_INC :=
 $(O)/rt/settings_panel.o: IMGUIFLAGS += -DMHGU_VERSION='"$(VERSION)"'
@@ -710,7 +728,11 @@ endif
 
 # Exercise real ImGui navigation without a game dump or graphics device.
 .PHONY: test-settings-panel
-test-settings-panel: $(O)/rt/settings_panel.o $(O)/rt/binding_view.o $(O)/rt/actions.o $(O)/rt/modorder.o $(O)/rt/arcmerge.o $(O)/rt/config.o $(O)/rt/config_store.o $(O)/rt/log.o $(O)/imgui/imgui/imgui.o $(O)/imgui/imgui/imgui_draw.o $(O)/imgui/imgui/imgui_tables.o $(O)/imgui/imgui/imgui_widgets.o $(LIB_STAMPS)
+# The headless test stubs the runtime, including its save service.
+$(O)/settings-test/panel.o: runtime/settings_panel.cpp $(O)/version.id $(LIB_STAMPS)
+	@mkdir -p $(dir $@)
+	$(CXX) $(IMGUIFLAGS) $(IMGUI_VK_INC) -DMHGU_VERSION='"$(VERSION)"' -Iruntime -c $< -o $@
+test-settings-panel: $(O)/settings-test/panel.o $(O)/rt/binding_view.o $(O)/rt/actions.o $(O)/rt/modorder.o $(O)/rt/arcmerge.o $(O)/rt/config.o $(O)/rt/config_store.o $(O)/rt/log.o $(O)/imgui/imgui/imgui.o $(O)/imgui/imgui/imgui_draw.o $(O)/imgui/imgui/imgui_tables.o $(O)/imgui/imgui/imgui_widgets.o $(LIB_STAMPS)
 	@mkdir -p $(O)/settings-test
 	$(CXX) $(IMGUIFLAGS) -Iruntime tests/test_settings_panel.cpp $(filter %.o,$^) $(SDL_LIBS) -o $(O)/settings-test/test-settings-panel$(if $(filter windows,$(PLATFORM)),.exe)
 	$(O)/settings-test/test-settings-panel$(if $(filter windows,$(PLATFORM)),.exe)

@@ -25,6 +25,9 @@
 #include <string>
 #include <vector>
 
+#ifdef MHGU_CLOUD_WINDOWS
+#include "cloud_panel.h"
+#endif
 #include "imgui.h"
 #include "imgui_internal.h"  // (the Forge window's Cancel: ImGui's active item, popups and nav window)
 // stb_truetype's own copy (ImGui's is static to imgui_draw.cpp): a font file is checked with it before ImGui gets it,
@@ -1165,6 +1168,17 @@ void overlay_frame(void *cpu) {
     }
     uint32_t w = g_disp_w, h = g_disp_h;
     if (!w || !h) return;
+#ifdef MHGU_CLOUD_WINDOWS
+    // The bundled subset lacks some cloud labels and names. Merge before NewFrame.
+    static ImFont *cloud_font;
+    if (cloud_visible() && g_ui_font && cloud_font != g_ui_font) {
+        cloud_font = g_ui_font;
+        if (!g_ui_font->IsGlyphInFont(0x6CA7) || !g_ui_font->IsGlyphInFont(0x8D26)) {
+            FontFile f = han_font_find();
+            if (!f.path.empty()) font_merge(g_ui_font, f.path.c_str(), f.font_no);
+        }
+    }
+#endif
     language_font_merge(settings_panel_language());  // (the menu's language as picked, before Save too)
     float scale = frame_setup(io, w, h, now);
     apply_input(io);
